@@ -225,12 +225,24 @@ const SAFE_DOTNET_STATIC_METHODS = new Set([
 // Any PowerShell verb or full cmdlet that mutates disk, OS, registry, processes, or security
 const PS_MUTATING_CMDLET_RE = /\b(?:(?:Remove|Del|Clear|Set|New|Add|Copy|Move|Rename|Stop|Restart|Start|Kill|Invoke|Uninstall|Install|Disable|Enable|Register|Unregister|Export|Import|Update|Reset|Revoke|Grant|Lock|Unlock|Mount|Dismount|Publish|Push|Save|Send|Submit)-[A-Za-z][A-Za-z0-9]*|Out-File|Tee-Object|Compress-Archive|Expand-Archive|Write-EventLog)\b/gi;
 
-// Exceptions to PS_MUTATING_CMDLET_RE that are strictly safe read-only
+// Exceptions to PS_MUTATING_CMDLET_RE that are strictly safe read-only / session-local navigation
 const PS_SAFE_CMDLET_EXCEPTIONS = new Set([
   'start-sleep',
+  'set-location',
+  'push-location',
+  'pop-location',
   'invoke-restmethod',
   'invoke-webrequest',
 ]);
+
+// Known string-returning PowerShell properties/methods where `.Replace(...)` is strictly `String.Replace`
+const PS_SAFE_STRING_RECEIVER_RE =
+  /(?:['"]|\.(?:FullName|Name|BaseName|DirectoryName|Extension|Path|PSPath|Value|Text|Content|Line|Message|Key|Id|Url|Uri|Host|CommandLine)|\.(?:ToString|Trim|TrimStart|TrimEnd|ToLower|ToUpper|ToLowerInvariant|ToUpperInvariant|Substring|Replace|Normalize|PadLeft|PadRight)\s*\([^()]*\))$/i;
+
+function isSafeStringReplaceCall(masked, matchIndex) {
+  const before = masked.slice(0, matchIndex).trimEnd();
+  return PS_SAFE_STRING_RECEIVER_RE.test(before);
+}
 
 // Bare mutating / destructive commands or aliases in PowerShell scripts
 const PS_BLOCKED_BARE_COMMANDS_RE = /(?:^|[\s;|&({])(?:rm|ri|del|erase|rd|rmdir|clc|mv|move|cp|copy|ren|ni|md|mkdir|iex|icm|saps|spps|sc|scb|reg|regedit|icacls|takeown|cacls|attrib|chmod|chown|sudo|runas|taskkill|kill|shutdown|format|diskpart|bcdedit|schtasks|vssadmin|wbadmin|cipher|netsh|msiexec|wmic|ssh|scp|sftp|ftp|rsync|cmd|powershell|pwsh|bash|sh|wsl|npx|pnpx|bunx)(?=$|[\s;|&)}])/i;
@@ -293,9 +305,14 @@ export function analyzePowerShellScript(rawScript) {
   }
 
   // 4. Check mutating .NET instance method calls like `.Delete(`, `.WriteAllText(`, `.MoveTo(`, `.Kill(`
-  const badInstanceMethod = masked.match(/\.\s*(Delete|Remove|Create|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|MoveTo|CopyTo|Replace|Kill|Start|SetValue|DeleteValue|CreateSubKey|DeleteSubKey|DownloadFile|DownloadString|UploadFile|UploadString|Send|PostAsync|PutAsync|DeleteAsync)\s*\(/i);
-  if (badInstanceMethod) {
-    return { readonlySafe: false, reason: `ps_mutating_method:${badInstanceMethod[1]}` };
+  const badInstanceMethodRe = /\.\s*(Delete|Remove|Create|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|MoveTo|CopyTo|Replace|Kill|Start|SetValue|DeleteValue|CreateSubKey|DeleteSubKey|DownloadFile|DownloadString|UploadFile|UploadString|Send|PostAsync|PutAsync|DeleteAsync)\s*\(/gi;
+  let im;
+  while ((im = badInstanceMethodRe.exec(masked)) !== null) {
+    const methodName = im[1];
+    if (methodName.toLowerCase() === 'replace' && isSafeStringReplaceCall(masked, im.index)) {
+      continue;
+    }
+    return { readonlySafe: false, reason: `ps_mutating_method:${methodName}` };
   }
 
   // 5. Check mutating PowerShell cmdlets (`Remove-*`, `Set-*`, `New-*`, `Out-File`, etc.)

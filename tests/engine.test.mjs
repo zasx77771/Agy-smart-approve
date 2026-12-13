@@ -164,23 +164,25 @@ describe('engine: end-to-end PreToolUse + PostToolUse learning', () => {
     assert.equal(processHookPayload(makePre('tc-3', 'git diff a.ts'), store).decision, 'allow');
   });
 
-  it('supports opt-in files and mcp categories only when enabled', () => {
+  it('respects tools.files toggle and merges external files when enabled', () => {
     const filePre = {
       hookEventName: 'PreToolUse',
       conversationId: 'conv-1',
-      toolCall: { id: 'f-1', name: 'read_file', args: { Path: 'D:\\ext\\a.txt' } },
+      workspacePaths: ['C:\\proj\\demo'],
+      toolCall: { id: 'f-1', name: 'read_file', args: { Path: 'D:\\ext\\docs\\a.txt' } },
     };
-    // Off by default -> does not learn
+    // Explicitly disabled -> pass-through, does not learn
+    store.updateConfig((c) => ({ ...c, tools: { ...c.tools, files: false } }));
     assert.equal(processHookPayload(filePre, store).decision, 'allow');
     assert.equal(Object.keys(store.readState().pending).length, 0);
 
-    // Enable files
+    // Re-enable files -> prompts once, learns, then auto-approves sibling & nested file
     store.updateConfig((c) => ({ ...c, tools: { ...c.tools, files: true } }));
     assert.equal(processHookPayload(filePre, store).decision, 'ask');
     processHookPayload({ ...filePre, hookEventName: 'PostToolUse', error: '' }, store);
     const filePre2 = {
       ...filePre,
-      toolCall: { id: 'f-2', name: 'read_file', args: { Path: 'D:\\ext\\b.txt' } },
+      toolCall: { id: 'f-2', name: 'read_file', args: { Path: 'D:\\ext\\docs\\b.txt' } },
     };
     assert.equal(processHookPayload(filePre2, store).decision, 'auto_approve');
   });

@@ -5,7 +5,7 @@
  */
 
 import { createStore } from './state_store.mjs';
-import { explainCommand } from './engine.mjs';
+import { explainCommand, explainToolCall } from './engine.mjs';
 import { analyzeToolCall } from './matcher.mjs';
 
 function parseFlags(argv) {
@@ -75,11 +75,13 @@ Usage:
   node src/cli.mjs unforce-ask <signature-or-command>
   node src/cli.mjs never <pattern>
   node src/cli.mjs unnever <pattern>
-  node src/cli.mjs config [--mode auto|strict|balanced|relaxed] [--scope workspace|session|global] [--ttl <min>] [--files on|off] [--mcp on|off] [--cmd on|off] [--learn on|off] [--explain on|off]
+  node src/cli.mjs config [--mode auto|strict|balanced|relaxed] [--scope workspace|session|global] [--ttl <min>] [--file-policy subtree|auto_read|parent|readonly_only] [--mcp-policy tiered|conservative|server] [--files on|off] [--mcp on|off] [--cmd on|off] [--learn on|off] [--explain on|off]
   node src/cli.mjs pause | resume
   node src/cli.mjs clear [--session <id> | --workspace | --global | --all]
   node src/cli.mjs audit [--limit 20] [--json]
   node src/cli.mjs explain "<command>" [--session <id>] [--workspace <path>] [--json]
+  node src/cli.mjs explain --file "<path>" [--action read|write|edit] [--session <id>] [--workspace <path>] [--json]
+  node src/cli.mjs explain --mcp "<server>/<tool>" [--session <id>] [--workspace <path>] [--json]
 `);
 }
 
@@ -115,6 +117,9 @@ function main() {
       scope: config.scope,
       workspaceTtlMinutes: config.workspaceTtlMinutes,
       learnFromApprovals: config.learnFromApprovals,
+      explainOnPrompt: config.explainOnPrompt,
+      filePolicy: config.filePolicy,
+      mcpPolicy: config.mcpPolicy,
       tools: config.tools,
       persistentAllowCount: config.persistentAllow.length,
       forceAskCount: config.forceAsk.length,
@@ -138,6 +143,8 @@ function main() {
     console.log(`  Scope       : ${config.scope}${config.scope === 'workspace' ? ` (TTL ${config.workspaceTtlMinutes}m)` : ''}`);
     console.log(`  Auto-Learn  : ${config.learnFromApprovals ? 'on' : 'off'}`);
     console.log(`  Auto-Explain: ${config.explainOnPrompt ? 'on' : 'off'}`);
+    console.log(`  File Policy : ${config.filePolicy} (files=${config.tools.files ? 'on' : 'off'})`);
+    console.log(`  MCP Policy  : ${config.mcpPolicy} (mcp=${config.tools.mcp ? 'on' : 'off'})`);
     console.log(`  Tools       : run_command=${config.tools.run_command ? 'on' : 'off'}, files=${config.tools.files ? 'on' : 'off'}, mcp=${config.tools.mcp ? 'on' : 'off'}`);
     console.log(`  Rules       : persistentAllow=${config.persistentAllow.length}, forceAsk=${config.forceAsk.length}, neverAutoApprove=${config.neverAutoApprove.length}`);
     console.log(`  Learned     : sessions=${learnedSessionSigs} (across ${sessionCount} conv), workspaces=${learnedWsSigs}, global=${learnedGlobalSigs}`);
@@ -242,6 +249,12 @@ function main() {
         const ttl = Number(flags.ttl);
         if (Number.isFinite(ttl) && ttl > 0) c.workspaceTtlMinutes = Math.floor(ttl);
       }
+      if (flags['file-policy'] && ['subtree', 'auto_read', 'parent', 'readonly_only'].includes(String(flags['file-policy']))) {
+        c.filePolicy = String(flags['file-policy']);
+      }
+      if (flags['mcp-policy'] && ['tiered', 'conservative', 'server'].includes(String(flags['mcp-policy']))) {
+        c.mcpPolicy = String(flags['mcp-policy']);
+      }
       if (flags.files !== undefined) {
         const b = parseBoolFlag(flags.files);
         if (b !== null) c.tools.files = b;
@@ -310,22 +323,52 @@ function main() {
   }
 
   if (cmd === 'explain') {
-    const commandLine = positional.slice(1).join(' ').trim();
-    if (!commandLine) {
-      console.error('Usage: node src/cli.mjs explain "<command>"');
-      process.exit(1);
-    }
-    const res = explainCommand(commandLine, store, {
+    const ctx = {
       conversationId: typeof flags.session === 'string' ? flags.session : '',
       workspacePath: typeof flags.workspace === 'string' ? flags.workspace : process.cwd(),
-    });
+    };
+    let res;
+    let label = 'Command';
+    let targetDisplay = '';
+
+    if (typeof flags.file === 'string' && flags.file.trim()) {
+      const actionRaw = String(flags.action || 'read').toLowerCase();
+      const toolName =
+        actionRaw === 'write' || actionRaw === 'write_file'
+          ? 'write_file'
+          : actionRaw === 'edit' || actionRaw === 'edit_file'
+            ? 'edit_file'
+            : 'read_file';
+      targetDisplay = `${toolName} ${flags.file.trim()}`;
+      label = 'File      ';
+      res = explainToolCall({ name: toolName, args: { Path: flags.file.trim() } }, store, ctx);
+    } else if (typeof flags.mcp === 'string' && flags.mcp.trim()) {
+      const spec = flags.mcp.trim();
+      const slash = spec.indexOf('/');
+      const toolCall = slash > 0
+        ? { name: 'call_mcp_tool', args: { ServerName: spec.slice(0, slash), ToolName: spec.slice(slash + 1), Arguments: {} } }
+        : { name: spec.startsWith('mcp_') ? spec : `mcp_${spec}`, args: {} };
+      targetDisplay = spec;
+      label = 'MCP Tool  ';
+      res = explainToolCall(toolCall, store, ctx);
+    } else {
+      const commandLine = positional.slice(1).join(' ').trim();
+      if (!commandLine) {
+        console.error('Usage: node src/cli.mjs explain "<command>" | --file "<path>" [--action read|write|edit] | --mcp "<server>/<tool>"');
+        process.exit(1);
+      }
+      targetDisplay = commandLine;
+      label = 'Command   ';
+      res = explainCommand(commandLine, store, ctx);
+    }
+
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
-    console.log(`Command   : ${res.commandLine}`);
-    console.log(`Mode/Scope: ${res.mode} / ${res.scope}`);
-    console.log(`Safe      : ${res.safe}${res.blockedReason ? ` (${res.blockedReason})` : ''}`);
+    console.log(`${label}: ${targetDisplay}`);
+    console.log(`Mode/Scope: ${res.mode} / ${res.scope} (filePolicy=${res.filePolicy}, mcpPolicy=${res.mcpPolicy})`);
+    console.log(`Safe      : ${res.safe}${res.passThrough ? ' (in-workspace pass-through)' : ''}${res.blockedReason ? ` (${res.blockedReason})` : ''}`);
     console.log(`Explain   : ${res.explanation}`);
     console.log(`Decision  : ${res.predictedDecision}`);
     if (res.signatures.length > 0) {

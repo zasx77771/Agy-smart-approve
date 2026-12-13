@@ -2,7 +2,7 @@
   "agy-smart-approve": {
     "PreToolUse": [
       {
-        "matcher": "run_command|read_file|write_file|edit_file|call_mcp_tool|mcp_.*",
+        "matcher": "run_command|read_file|write_file|edit_file|call_mcp_tool|mcp_.*|list_resources|read_resource",
         "hooks": [
           {
             "type": "command",
@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file|write_file|edit_file|call_mcp_tool|mcp_.*",
+        "matcher": "run_command|read_file|write_file|edit_file|call_mcp_tool|mcp_.*|list_resources|read_resource",
         "hooks": [
           {
             "type": "command",

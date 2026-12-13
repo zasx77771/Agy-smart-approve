@@ -66,7 +66,17 @@ const BLOCK_REASON_LABELS = [
   [/^(?:script_content_)?node_child_process$/i, 'Node.js 代码调用子进程执行外部命令'],
   [/^(?:script_content_)?node_dynamic_eval$/i, 'Node.js 代码包含动态执行 (eval/Function)'],
   [/^(?:script_content_)?node_network_call$/i, 'Node.js 代码发起网络请求'],
-  [/^(?:script_content_)?sensitive_path$/i, '涉及敏感凭据或系统关键路径 (.ssh/.aws/.env/config.json/System32)'],
+  [/^(?:script_content_)?sensitive_path$/i, '涉及敏感凭据或系统关键路径 (.ssh/.aws/.env/密钥/config.json/System32)'],
+  [/^system_protected_path$/i, '写入系统或 Antigravity 配置受保护目录 (Windows/Program Files/.gemini/config)'],
+  [/^file_policy_write_blocked$/i, '当前外部文件策略 (readonly_only) 禁止自动合并写入操作'],
+  [/^strict_mode_file_write$/i, '保守模式下禁止自动合并工作区外文件写入'],
+  [/^mcp_high_risk_tool:(.+)$/i, (_, t) => `高危/破坏性或外部副作用 MCP 工具 (${t})`],
+  [/^mcp_run_checks_empty$/i, 'MCP run_checks 缺少待执行的命令列表'],
+  [/^mcp_run_checks_blocked:(.+)$/i, (_, inner) => `MCP run_checks 内含高危命令：${describeBlockedReasonZh(inner)}`],
+  [/^mcp_verify_blocked:(.+)$/i, (_, inner) => `MCP apply_edits 的 verify 命令未通过安全校验：${describeBlockedReasonZh(inner)}`],
+  [/^strict_mode_mcp_write:(.+)$/i, (_, t) => `保守模式下非只读 MCP 工具 (${t})`],
+  [/^missing_mcp_server$/i, '无法识别 MCP 服务名称'],
+  [/^missing_path$/i, '缺少目标文件路径'],
   [/^nested_shell:(.+)$/i, (_, sh) => `嵌套子壳执行 (${sh})`],
   [/^command_substitution$/i, '包含命令替换 $(...)'],
   [/^subexpression_array$/i, '包含子表达式数组 @(...)'],
@@ -201,14 +211,26 @@ export function describeSignatureZh(sig) {
     return `执行命令 (${rest})`;
   }
 
-  const fileMatch = s.match(/^file:(read_file|write_file|edit_file):(.+)$/);
+  const fileMatch = s.match(/^file:(read|write|read_file|write_file|edit_file):(.+)$/);
   if (fileMatch) {
-    const actionZh = fileMatch[1] === 'read_file' ? '读取' : fileMatch[1] === 'write_file' ? '写入' : '编辑';
-    return `${actionZh}工作区外目录文件 (${fileMatch[2]})`;
+    const kind = fileMatch[1];
+    const dir = fileMatch[2];
+    const actionZh =
+      kind === 'read' || kind === 'read_file'
+        ? '读取'
+        : kind === 'edit_file'
+          ? '编辑'
+          : '写入/编辑';
+    const shortDir = dir.length > 48 ? `...${dir.slice(-45)}` : dir;
+    return `${actionZh}工作区外目录文件 (${shortDir})`;
   }
 
   if (s.startsWith('mcp:')) {
-    return `调用 MCP 工具 (${s.slice(4)})`;
+    const target = s.slice(4);
+    if (target.endsWith('/*')) {
+      return `调用 MCP 服务工具 (${target})`;
+    }
+    return `调用 MCP 工具 (${target})`;
   }
 
   return s;
@@ -231,9 +253,13 @@ export function describeScopeZh(scope, ttlMinutes = 120, hasWorkspace = true) {
 export function describeSourceZh(source) {
   if (source === 'win10_auto_readonly') return 'Win10 只读校验';
   if (source === 'persistent') return '常驻白名单';
+  if (source === 'persistent_subtree') return '常驻白名单(上级目录)';
   if (source === 'workspace') return '本项目已学习';
+  if (source === 'workspace_subtree') return '本项目已学习(上级目录)';
   if (source === 'session') return '本会话已学习';
+  if (source === 'session_subtree') return '本会话已学习(上级目录)';
   if (source === 'global') return '全局已学习';
+  if (source === 'global_subtree') return '全局已学习(上级目录)';
   return source || '已授权';
 }
 

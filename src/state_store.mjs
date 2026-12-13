@@ -19,10 +19,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   learnFromApprovals: true,
   explainOnPrompt: true,
   forceAskAction: 'force_ask', // 'force_ask' | 'ask'
+  filePolicy: 'subtree', // 'subtree' | 'auto_read' | 'parent' | 'readonly_only'
+  mcpPolicy: 'tiered', // 'tiered' | 'conservative' | 'server'
   tools: {
     run_command: true,
-    files: false,
-    mcp: false,
+    files: true,
+    mcp: true,
   },
   persistentAllow: [],
   forceAsk: [],
@@ -117,6 +119,12 @@ function mergeConfig(raw) {
         ? obj.explainOnPrompt
         : DEFAULT_CONFIG.explainOnPrompt,
     forceAskAction: obj.forceAskAction === 'ask' ? 'ask' : 'force_ask',
+    filePolicy: ['subtree', 'auto_read', 'parent', 'readonly_only'].includes(obj.filePolicy)
+      ? obj.filePolicy
+      : DEFAULT_CONFIG.filePolicy,
+    mcpPolicy: ['tiered', 'conservative', 'server'].includes(obj.mcpPolicy)
+      ? obj.mcpPolicy
+      : DEFAULT_CONFIG.mcpPolicy,
     tools: {
       run_command: typeof tools.run_command === 'boolean' ? tools.run_command : DEFAULT_CONFIG.tools.run_command,
       files: typeof tools.files === 'boolean' ? tools.files : DEFAULT_CONFIG.tools.files,

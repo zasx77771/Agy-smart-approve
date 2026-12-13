@@ -6,6 +6,7 @@
  * - call_mcp_tool / mcp_* (optional, grouped by server/tool or server/*)
  */
 
+import os from 'node:os';
 import path from 'node:path';
 import { parseCommandLine } from './command_parser.mjs';
 import {
@@ -150,13 +151,44 @@ const SENSITIVE_PATH_PATTERNS = [
   /(?:^|\/)\.npmrc$/i,
   /(?:^|\/)\.pypirc$/i,
   /(?:^|\/)\.netrc$/i,
+  /(?:^|\/)\.git-credentials$/i,
   /(?:^|\/)\.env(?:\.[^/]*)?$/i,
   /(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i,
+  /(?:^|\/)credentials(?:\.[^/]*)?\.json$/i,
+  /(?:^|\/)secrets?(?:\.[^/]*)?\.(?:json|ya?ml|toml|env|txt)$/i,
+  /\.(?:pem|key|p12|pfx|kdbx|keystore|jks)$/i,
+  /(?:^|\/)ntuser\.dat$/i,
   /(?:^|\/)\.gemini\/config\/config\.json$/i,
   /(?:^|\/)mcp_config\.json$/i,
   /^c:\/windows\/system32(?:\/|$)/i,
   /^\/etc\/(?:passwd|shadow|sudoers)(?:\/|$)/i,
 ];
+
+const SYSTEM_WRITE_BLOCKED_PATTERNS = [
+  /^c:\/windows(?:\/|$)/i,
+  /^c:\/program files(?: \(x86\))?(?:\/|$)/i,
+  /^c:\/programdata(?:\/|$)/i,
+  /(?:^|\/)\.gemini\/config(?:\/|$)/i,
+  /(?:^|\/)\.gitconfig$/i,
+  /^\/(?:etc|usr|bin|sbin|system|library)(?:\/|$)/i,
+];
+
+const KNOWN_COMPOUND_MCP_SERVERS = [
+  'agy-fast_fast',
+  'agy-beautify_agy-dsh-subagent',
+];
+
+const MCP_VERB_BOUNDARY_RE =
+  /_((?:list|get|read|search|query|find|fetch|describe|inspect|view|show|check|status|info|count|stat|stats|ping|health|version|help|explain|preview|diff|log|logs|lookup|resolve|validate|verify|batch|quick|artifact|create|update|edit|write|apply|publish|add|set|draft|comment|upload|open|delete|remove|drop|destroy|purge|truncate|wipe|clear|reset|revoke|uninstall|send|reply|post|charge|pay|refund|transfer|payout|deploy|share|grant|exec|execute|eval|run|dsh|kill|terminate|shutdown)(?:_|$))/i;
+
+const MCP_HIGH_RISK_TOOL_RE =
+  /^(?:(?:bulk_|batch_|force_|hard_)?(?:delete|remove|rm|drop|destroy|purge|truncate|wipe|clear_all|reset|revoke|uninstall|send|reply_email|post_tweet|charge|pay|refund|transfer|payout|deploy|share|grant|set_permission|change_permission|exec|execute|eval|run_command|run_shell|dsh_run|kill|terminate|shutdown)(?:$|_)|.*_(?:delete|remove|drop|destroy|purge|truncate|wipe|revoke|uninstall|send|charge|pay|refund|transfer|payout|deploy|share|exec|execute|eval|kill|terminate|shutdown)$)/i;
+
+const MCP_READONLY_TOOL_RE =
+  /^(?:list|get|read|search|query|find|fetch|describe|inspect|view|show|check|status|info|count|stat|stats|ping|health|version|help|explain|preview|diff|log|logs|lookup|resolve|validate|verify|batch_search|read_slices|quick_outline|artifact_guide|dsh_status|dsh_info)(?:$|_)/i;
+
+const MCP_READONLY_SUFFIX_RE =
+  /_(?:status|info|list|guide|outline|search|preview|diff|logs|resources|resource)$/i;
 
 /**
  * Normalize executable token into canonical name and whether it's a path to a local script.
@@ -673,8 +705,162 @@ function classifyPowerShellCmdlet(cmdlet, verb, args, mode) {
  */
 export function normalizePathKey(filePath) {
   if (!filePath) return '';
-  const resolved = path.resolve(String(filePath)).replace(/\\/g, '/');
+  let resolved = path.resolve(String(filePath)).replace(/\\/g, '/');
+  if (resolved.length > 1 && !/^[A-Za-z]:\/$/.test(resolved)) {
+    resolved = resolved.replace(/\/+$/, '');
+  }
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Check whether targetPath is equal to or nested inside dirPath.
+ */
+export function isPathInsideDir(targetPath, dirPath) {
+  const target = normalizePathKey(targetPath);
+  const dir = normalizePathKey(dirPath);
+  if (!target || !dir) return false;
+  if (target === dir) return true;
+  const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+  return target.startsWith(prefix);
+}
+
+/**
+ * Guard subtree inheritance so approving a file in a drive root, system root,
+ * or user home directory NEVER cascades to the entire drive or home folder.
+ */
+export function isSubtreeEligibleDir(dirPath) {
+  const norm = normalizePathKey(dirPath);
+  if (!norm) return false;
+  // Drive or filesystem root
+  if (norm === '/' || /^[a-z]:\/?$/i.test(norm)) return false;
+
+  // User home directory itself
+  try {
+    const home = normalizePathKey(os.homedir());
+    if (home && norm === home) return false;
+  } catch {
+    // ignore homedir lookup errors
+  }
+
+  // Broad system roots and top-level user profile directories
+  if (/^[a-z]:\/(?:users|windows|program files|program files \(x86\)|programdata)$/i.test(norm)) {
+    return false;
+  }
+  if (/^[a-z]:\/users\/[^/]+$/i.test(norm)) {
+    return false;
+  }
+  if (/^\/(?:users|home|etc|var|usr|tmp|opt|system|library)$/i.test(norm)) {
+    return false;
+  }
+  if (/^\/(?:users|home)\/[^/]+$/i.test(norm)) {
+    return false;
+  }
+  return true;
+}
+
+function isSensitiveNormalizedPath(normPath) {
+  if (!normPath) return false;
+  for (const re of SENSITIVE_PATH_PATTERNS) {
+    if (re.test(normPath)) return true;
+  }
+  return false;
+}
+
+function isSystemProtectedWritePath(normPath) {
+  if (!normPath) return false;
+  for (const re of SYSTEM_WRITE_BLOCKED_PATTERNS) {
+    if (re.test(normPath)) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse eager MCP tool names (`mcp_<server>_<tool>`), accurately handling
+ * server names containing underscores (e.g. `mcp_agy-fast_fast_batch_search`).
+ */
+export function parseEagerMcpName(toolName) {
+  const rest = String(toolName || '').slice(4);
+  const lowerRest = rest.toLowerCase();
+
+  for (const prefix of KNOWN_COMPOUND_MCP_SERVERS) {
+    if (lowerRest.startsWith(`${prefix}_`)) {
+      return {
+        server: prefix,
+        tool: lowerRest.slice(prefix.length + 1),
+      };
+    }
+  }
+
+  const verbMatch = lowerRest.match(MCP_VERB_BOUNDARY_RE);
+  if (verbMatch && verbMatch.index > 0) {
+    return {
+      server: lowerRest.slice(0, verbMatch.index),
+      tool: lowerRest.slice(verbMatch.index + 1),
+    };
+  }
+
+  const sep = lowerRest.indexOf('_');
+  if (sep > 0) {
+    return {
+      server: lowerRest.slice(0, sep),
+      tool: lowerRest.slice(sep + 1),
+    };
+  }
+  return { server: lowerRest, tool: '*' };
+}
+
+function collectMcpTargetPaths(tool, toolArgs, baseCwd) {
+  const rawPaths = [];
+  if (!toolArgs || typeof toolArgs !== 'object') return rawPaths;
+
+  const cwd = typeof toolArgs.cwd === 'string' && toolArgs.cwd.trim() ? toolArgs.cwd.trim() : baseCwd;
+  const resolveOne = (p) => {
+    if (!p || typeof p !== 'string') return;
+    const trimmed = p.trim();
+    if (!trimmed) return;
+    rawPaths.push(cwd ? path.resolve(cwd, trimmed) : trimmed);
+  };
+
+  if (tool === 'apply_edits' && Array.isArray(toolArgs.edits)) {
+    for (const item of toolArgs.edits) {
+      if (item && typeof item.path === 'string') resolveOne(item.path);
+    }
+  }
+  if (tool === 'batch_search' && Array.isArray(toolArgs.queries)) {
+    for (const q of toolArgs.queries) {
+      if (q && typeof q.path === 'string') resolveOne(q.path);
+    }
+  }
+  if (tool === 'quick_outline' && Array.isArray(toolArgs.paths)) {
+    for (const p of toolArgs.paths) resolveOne(p);
+  }
+  if (tool === 'read_slices') {
+    if (Array.isArray(toolArgs.outlines)) {
+      for (const p of toolArgs.outlines) resolveOne(p);
+    }
+    if (Array.isArray(toolArgs.slices)) {
+      for (const s of toolArgs.slices) {
+        if (s && typeof s.path === 'string') resolveOne(s.path);
+      }
+    }
+    if (Array.isArray(toolArgs.symbols)) {
+      for (const sym of toolArgs.symbols) {
+        if (typeof sym === 'string') resolveOne(sym.split('::')[0]);
+      }
+    }
+    if (Array.isArray(toolArgs.lineRanges)) {
+      for (const lr of toolArgs.lineRanges) {
+        if (typeof lr === 'string') {
+          // Strip trailing :start-end while preserving Windows drive letter C:\...
+          resolveOne(lr.replace(/:[0-9,-]+$/, ''));
+        }
+      }
+    }
+  }
+  if (typeof toolArgs.path === 'string') resolveOne(toolArgs.path);
+  if (typeof toolArgs.Path === 'string') resolveOne(toolArgs.Path);
+
+  return rawPaths;
 }
 
 /**
@@ -979,71 +1165,354 @@ export function analyzeToolCall(toolCall, config, context = {}) {
     };
   }
 
-  // 2. File tools (opt-in)
+  // 2. File tools (workspace/artifact pass-through + configurable external-file policies)
   if (name === 'read_file' || name === 'write_file' || name === 'edit_file') {
     const rawPath = String(args.Path || args.path || '').trim();
     if (!rawPath) {
-      return { toolCategory: 'files', safe: false, blockedReason: 'missing_path', signatures: [], preview: '' };
+      return { toolCategory: 'files', safe: false, autoApproveImmediate: false, blockedReason: 'missing_path', signatures: [], preview: '' };
     }
+
+    const wsPaths = Array.isArray(context?.workspacePaths) ? context.workspacePaths : [];
+    const artifactDir = context?.artifactDirectoryPath || '';
+    const inWorkspace =
+      wsPaths.some((ws) => isPathInsideDir(rawPath, ws)) ||
+      (artifactDir ? isPathInsideDir(rawPath, artifactDir) : false);
+
+    // Zero interference for files inside the active workspace or conversation artifact directory
+    if (inWorkspace) {
+      return {
+        toolCategory: 'files',
+        passThrough: true,
+        safe: true,
+        autoApproveImmediate: false,
+        tier: name === 'read_file' ? 'readonly' : 'write',
+        blockedReason: null,
+        signatures: [],
+        preview: rawPath,
+      };
+    }
+
     const norm = normalizePathKey(rawPath);
-    for (const re of SENSITIVE_PATH_PATTERNS) {
-      if (re.test(norm)) {
+
+    // User-configured neverAutoApprove patterns
+    for (const pat of config?.neverAutoApprove || []) {
+      if (matchUserPattern(rawPath, pat) || matchUserPattern(norm, pat)) {
         return {
           toolCategory: 'files',
           safe: false,
-          blockedReason: 'sensitive_path',
+          autoApproveImmediate: false,
+          blockedReason: `never_auto_approve:${pat}`,
           signatures: [],
           preview: rawPath,
         };
       }
     }
-    if (mode === 'strict' && name !== 'read_file') {
+
+    if (isSensitiveNormalizedPath(norm)) {
       return {
         toolCategory: 'files',
         safe: false,
+        autoApproveImmediate: false,
+        blockedReason: 'sensitive_path',
+        signatures: [],
+        preview: rawPath,
+      };
+    }
+
+    const isRead = name === 'read_file';
+    if (!isRead && isSystemProtectedWritePath(norm)) {
+      return {
+        toolCategory: 'files',
+        safe: false,
+        autoApproveImmediate: false,
+        blockedReason: 'system_protected_path',
+        signatures: [],
+        preview: rawPath,
+      };
+    }
+
+    const filePolicy = config?.filePolicy || 'subtree';
+    if (!isRead && mode === 'strict') {
+      return {
+        toolCategory: 'files',
+        safe: false,
+        autoApproveImmediate: false,
         blockedReason: 'strict_mode_file_write',
         signatures: [],
         preview: rawPath,
       };
     }
+    if (!isRead && filePolicy === 'readonly_only') {
+      return {
+        toolCategory: 'files',
+        safe: false,
+        autoApproveImmediate: false,
+        blockedReason: 'file_policy_write_blocked',
+        signatures: [],
+        preview: rawPath,
+      };
+    }
+
     const parentDir = normalizePathKey(path.dirname(rawPath));
+    const useSubtree = filePolicy === 'subtree' || filePolicy === 'auto_read';
+    const sig = useSubtree
+      ? `file:${isRead ? 'read' : 'write'}:${parentDir}`
+      : `file:${name}:${parentDir}`;
+
     return {
       toolCategory: 'files',
       safe: true,
+      autoApproveImmediate: mode === 'auto' && filePolicy === 'auto_read' && isRead,
+      allowSubtree: useSubtree,
+      tier: isRead ? 'readonly' : 'write',
       blockedReason: null,
-      signatures: [`file:${name}:${parentDir}`],
+      signatures: [sig],
       preview: rawPath,
     };
   }
 
-  // 3. MCP tools (opt-in)
-  if (name === 'call_mcp_tool' || name.startsWith('mcp_')) {
+  // 3. MCP tools (`call_mcp_tool`, eager `mcp_*`, `list_resources`, `read_resource`)
+  if (name === 'call_mcp_tool' || name.startsWith('mcp_') || name === 'list_resources' || name === 'read_resource') {
     let server = '';
     let tool = '';
-    if (name === 'call_mcp_tool') {
+    let toolArgs = args;
+
+    if (name === 'list_resources' || name === 'read_resource') {
+      server = String(args.ServerName || '').trim().toLowerCase();
+      tool = name;
+      toolArgs = args;
+    } else if (name === 'call_mcp_tool') {
       server = String(args.ServerName || '').trim().toLowerCase();
       tool = String(args.ToolName || '').trim().toLowerCase();
+      toolArgs = args.Arguments && typeof args.Arguments === 'object' ? args.Arguments : {};
     } else {
-      const rest = name.slice(4);
-      const sep = rest.indexOf('_');
-      if (sep > 0) {
-        server = rest.slice(0, sep).toLowerCase();
-        tool = rest.slice(sep + 1).toLowerCase();
-      } else {
-        server = rest.toLowerCase();
-        tool = '*';
+      const parsedMcp = parseEagerMcpName(name);
+      server = parsedMcp.server;
+      tool = parsedMcp.tool;
+      toolArgs = args;
+    }
+
+    if (!server) {
+      return {
+        toolCategory: 'mcp',
+        safe: false,
+        autoApproveImmediate: false,
+        blockedReason: 'missing_mcp_server',
+        signatures: [],
+        preview: name,
+      };
+    }
+
+    const fullId = `${server}/${tool}`;
+    const mcpPolicy = config?.mcpPolicy || 'tiered';
+
+    // Check user-configured neverAutoApprove patterns
+    for (const pat of config?.neverAutoApprove || []) {
+      if (matchUserPattern(fullId, pat) || matchUserPattern(`mcp:${fullId}`, pat)) {
+        return {
+          toolCategory: 'mcp',
+          safe: false,
+          autoApproveImmediate: false,
+          blockedReason: `never_auto_approve:${pat}`,
+          signatures: [],
+          preview: fullId,
+        };
       }
     }
-    if (!server) {
-      return { toolCategory: 'mcp', safe: false, blockedReason: 'missing_mcp_server', signatures: [], preview: name };
+
+    // 3a. Deep inspection for `run_checks` (inspect every shell command inside!)
+    if (tool === 'run_checks') {
+      const cmds = Array.isArray(toolArgs?.commands) ? toolArgs.commands : [];
+      if (cmds.length === 0) {
+        return {
+          toolCategory: 'mcp',
+          safe: false,
+          autoApproveImmediate: false,
+          blockedReason: 'mcp_run_checks_empty',
+          signatures: [],
+          preview: fullId,
+        };
+      }
+
+      const innerSigs = [];
+      const seenInner = new Set();
+      let allAutoReadonly = true;
+      let allReadonlyTier = true;
+
+      for (const entry of cmds) {
+        const cmdLine = typeof entry === 'string' ? entry : String(entry?.command || '').trim();
+        if (!cmdLine) {
+          return {
+            toolCategory: 'mcp',
+            safe: false,
+            autoApproveImmediate: false,
+            blockedReason: 'mcp_run_checks_empty',
+            signatures: [],
+            preview: fullId,
+          };
+        }
+        const subRes = analyzeToolCall(
+          { name: 'run_command', args: { CommandLine: cmdLine } },
+          config,
+          {
+            ...context,
+            cwd: entry?.cwd || toolArgs?.cwd || context?.cwd || '',
+          }
+        );
+        if (!subRes.safe) {
+          return {
+            toolCategory: 'mcp',
+            safe: false,
+            autoApproveImmediate: false,
+            blockedReason: `mcp_run_checks_blocked:${subRes.blockedReason}`,
+            detail: cmdLine.slice(0, 80),
+            signatures: [],
+            preview: `${fullId}: ${cmdLine.slice(0, 80)}`,
+          };
+        }
+        if (!subRes.autoApproveImmediate) allAutoReadonly = false;
+        if (subRes.tier !== 'readonly') allReadonlyTier = false;
+        for (const s of subRes.signatures || []) {
+          if (!seenInner.has(s)) {
+            seenInner.add(s);
+            innerSigs.push(s);
+          }
+        }
+      }
+
+      if (mode === 'auto' && mcpPolicy !== 'conservative' && allAutoReadonly) {
+        return {
+          toolCategory: 'mcp',
+          safe: true,
+          autoApproveImmediate: true,
+          tier: 'readonly',
+          blockedReason: null,
+          signatures: [`mcp:${fullId}`],
+          preview: `${fullId} (${cmds.length} cmd)`,
+        };
+      }
+
+      return {
+        toolCategory: 'mcp',
+        safe: true,
+        autoApproveImmediate: false,
+        tier: allReadonlyTier ? 'readonly' : 'write',
+        blockedReason: null,
+        signatures: [`mcp:${fullId}`, ...innerSigs],
+        preview: `${fullId} (${cmds.length} cmd)`,
+      };
     }
-    const sig = mode === 'relaxed' ? `mcp:${server}/*` : `mcp:${server}/${tool}`;
+
+    // 3b. Sensitive path & verify command checks for file-aware MCP tools (`apply_edits`, `batch_search`, `read_slices`, `quick_outline`)
+    const targetedPaths = collectMcpTargetPaths(tool, toolArgs, context?.cwd || '');
+    for (const tp of targetedPaths) {
+      const normTp = normalizePathKey(tp);
+      if (isSensitiveNormalizedPath(normTp)) {
+        return {
+          toolCategory: 'mcp',
+          safe: false,
+          autoApproveImmediate: false,
+          blockedReason: 'sensitive_path',
+          detail: tp,
+          signatures: [],
+          preview: `${fullId} (${tp})`,
+        };
+      }
+      if (tool === 'apply_edits' && isSystemProtectedWritePath(normTp)) {
+        return {
+          toolCategory: 'mcp',
+          safe: false,
+          autoApproveImmediate: false,
+          blockedReason: 'system_protected_path',
+          detail: tp,
+          signatures: [],
+          preview: `${fullId} (${tp})`,
+        };
+      }
+    }
+
+    if (tool === 'apply_edits' && typeof toolArgs?.verify === 'string' && toolArgs.verify.trim()) {
+      const verifyRes = analyzeToolCall(
+        { name: 'run_command', args: { CommandLine: toolArgs.verify.trim() } },
+        config,
+        {
+          ...context,
+          cwd: toolArgs?.cwd || context?.cwd || '',
+        }
+      );
+      if (!verifyRes.safe) {
+        return {
+          toolCategory: 'mcp',
+          safe: false,
+          autoApproveImmediate: false,
+          blockedReason: `mcp_verify_blocked:${verifyRes.blockedReason}`,
+          detail: toolArgs.verify.trim().slice(0, 80),
+          signatures: [],
+          preview: `${fullId} [verify]`,
+        };
+      }
+    }
+
+    // 3c. Tier 3: High-risk / destructive / external side-effect MCP tools -> hard guard
+    const isAllowedLocalArtifactPublish = server === 'magpie-artifacts' && tool === 'publish_artifact';
+    const isHighRiskTool =
+      !isAllowedLocalArtifactPublish &&
+      (MCP_HIGH_RISK_TOOL_RE.test(tool) || /(?:^|_)publish(?:$|_)/i.test(tool));
+
+    if (isHighRiskTool) {
+      return {
+        toolCategory: 'mcp',
+        safe: false,
+        autoApproveImmediate: false,
+        blockedReason: `mcp_high_risk_tool:${fullId}`,
+        signatures: [],
+        preview: fullId,
+      };
+    }
+
+    // 3d. Tier 1: Read-only MCP tools
+    const isReadonlyMcp =
+      name === 'list_resources' ||
+      name === 'read_resource' ||
+      MCP_READONLY_TOOL_RE.test(tool) ||
+      MCP_READONLY_SUFFIX_RE.test(tool);
+
+    if (isReadonlyMcp) {
+      return {
+        toolCategory: 'mcp',
+        safe: true,
+        autoApproveImmediate: mode === 'auto' && mcpPolicy !== 'conservative',
+        tier: 'readonly',
+        blockedReason: null,
+        signatures: [`mcp:${fullId}`],
+        preview: fullId,
+      };
+    }
+
+    // 3e. Tier 2: Normal / reversible write MCP tools
+    if (mode === 'strict') {
+      return {
+        toolCategory: 'mcp',
+        safe: false,
+        autoApproveImmediate: false,
+        blockedReason: `strict_mode_mcp_write:${fullId}`,
+        signatures: [],
+        preview: fullId,
+      };
+    }
+
+    const sig = (mcpPolicy === 'server' || mode === 'relaxed')
+      ? `mcp:${server}/*`
+      : `mcp:${fullId}`;
+
     return {
       toolCategory: 'mcp',
       safe: true,
+      autoApproveImmediate: false,
+      tier: 'write',
       blockedReason: null,
       signatures: [sig],
-      preview: `${server}/${tool}`,
+      preview: fullId,
     };
   }
 

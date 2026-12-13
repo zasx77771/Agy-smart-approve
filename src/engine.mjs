@@ -3,7 +3,13 @@
  * Pure, deterministic, and side-effect isolated via injected store & clock.
  */
 
-import { analyzeToolCall, matchUserPattern, normalizePathKey } from './matcher.mjs';
+import path from 'node:path';
+import {
+  analyzeToolCall,
+  isSubtreeEligibleDir,
+  matchUserPattern,
+  normalizePathKey,
+} from './matcher.mjs';
 import {
   buildDecisionReasonZh,
   describeBlockedReasonZh,
@@ -36,25 +42,25 @@ function matchesAnyRule(signatures, preview, patterns) {
   return null;
 }
 
-function findApprovalSource(signature, { config, state, conversationId, workspaceKey, now }) {
+function findExactApprovalSource(signature, { config, state, conversationId, workspaceKey, now }) {
   // 1. Persistent user allow rules
   for (const pat of config.persistentAllow || []) {
     if (matchUserPattern(signature, pat)) {
-      return { source: 'persistent', rule: pat };
+      return { source: 'persistent', matchedSig: signature, rule: pat };
     }
   }
 
   // 2. Active scope lookup
   if (config.scope === 'global') {
     if (state.global?.[signature]) {
-      return { source: 'global', record: state.global[signature] };
+      return { source: 'global', matchedSig: signature, record: state.global[signature] };
     }
   }
 
   if (workspaceKey && (config.scope === 'workspace' || config.scope === 'global')) {
     const wsRec = state.workspaces?.[workspaceKey]?.approved?.[signature];
     if (wsRec && (!wsRec.expiresAt || wsRec.expiresAt > now)) {
-      return { source: 'workspace', record: wsRec };
+      return { source: 'workspace', matchedSig: signature, record: wsRec };
     }
   }
 
@@ -62,7 +68,41 @@ function findApprovalSource(signature, { config, state, conversationId, workspac
   if (conversationId) {
     const sessRec = state.sessions?.[conversationId]?.approved?.[signature];
     if (sessRec) {
-      return { source: 'session', record: sessRec };
+      return { source: 'session', matchedSig: signature, record: sessRec };
+    }
+  }
+
+  return null;
+}
+
+function findApprovalSource(signature, ctx) {
+  const exact = findExactApprovalSource(signature, ctx);
+  if (exact) return exact;
+
+  // Subtree inheritance for external file policies (`subtree` / `auto_read`):
+  // if an eligible ancestor directory was approved for the same read/write action, inherit it.
+  const filePolicy = ctx.config?.filePolicy || 'subtree';
+  if (filePolicy === 'subtree' || filePolicy === 'auto_read') {
+    const m = String(signature || '').match(/^(file:(?:read|write):)(.+)$/);
+    if (m) {
+      const prefix = m[1];
+      let cur = m[2];
+      while (cur) {
+        const parent = path.posix.dirname(cur);
+        if (!parent || parent === cur || parent === '.') break;
+        if (!isSubtreeEligibleDir(parent)) break;
+        const ancestorSig = `${prefix}${parent}`;
+        const hit = findExactApprovalSource(ancestorSig, ctx);
+        if (hit) {
+          return {
+            ...hit,
+            source: `${hit.source}_subtree`,
+            baseSource: hit.source,
+            matchedSig: ancestorSig,
+          };
+        }
+        cur = parent;
+      }
     }
   }
 
@@ -91,15 +131,24 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
   if ((toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file') && !config.tools?.files) {
     return { decision: 'allow' };
   }
-  if ((toolName === 'call_mcp_tool' || toolName.startsWith('mcp_')) && !config.tools?.mcp) {
+  if (
+    (toolName === 'call_mcp_tool' || toolName.startsWith('mcp_') || toolName === 'list_resources' || toolName === 'read_resource') &&
+    !config.tools?.mcp
+  ) {
     return { decision: 'allow' };
   }
 
   const analysis = analyzeToolCall(toolCall, config, {
     cwd: payload?.cwd || '',
     workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
+    artifactDirectoryPath: payload?.artifactDirectoryPath || '',
   });
   if (!isToolCategoryEnabled(analysis.toolCategory, config)) {
+    return { decision: 'allow' };
+  }
+
+  // 0. Pass-through (e.g. files inside active workspace or conversation artifact directory)
+  if (analysis.passThrough) {
     return { decision: 'allow' };
   }
 
@@ -113,18 +162,16 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       { blockedReason: analysis.blockedReason },
       { withBadge: false }
     );
-    if (analysis.toolCategory === 'run_command') {
-      store.appendAudit({
-        event: 'blocked_guard',
-        tool: toolName,
-        reason: analysis.blockedReason,
-        explanation: auditExplanation,
-        conversationId,
-        workspaceKey: workspaceKey || null,
-        preview: analysis.preview,
-      });
-    }
-    return config.explainOnPrompt && analysis.toolCategory === 'run_command'
+    store.appendAudit({
+      event: 'blocked_guard',
+      tool: toolName,
+      reason: analysis.blockedReason,
+      explanation: auditExplanation,
+      conversationId,
+      workspaceKey: workspaceKey || null,
+      preview: analysis.preview,
+    });
+    return config.explainOnPrompt
       ? { decision: 'ask', reason: reasonZh }
       : { decision: 'allow' };
   }
@@ -201,19 +248,21 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
     // Update hit counters in state
     store.updateState((cur) => {
       for (const m of matchedSources) {
-        if (m.source === 'session' && cur.sessions?.[conversationId]?.approved?.[m.sig]) {
-          cur.sessions[conversationId].approved[m.sig].hits =
-            (cur.sessions[conversationId].approved[m.sig].hits || 0) + 1;
-          cur.sessions[conversationId].approved[m.sig].lastApprovedAt = now;
+        const srcKind = m.baseSource || m.source;
+        const targetSig = m.matchedSig || m.sig;
+        if (srcKind === 'session' && cur.sessions?.[conversationId]?.approved?.[targetSig]) {
+          cur.sessions[conversationId].approved[targetSig].hits =
+            (cur.sessions[conversationId].approved[targetSig].hits || 0) + 1;
+          cur.sessions[conversationId].approved[targetSig].lastApprovedAt = now;
           cur.sessions[conversationId].updatedAt = now;
-        } else if (m.source === 'workspace' && workspaceKey && cur.workspaces?.[workspaceKey]?.approved?.[m.sig]) {
-          cur.workspaces[workspaceKey].approved[m.sig].hits =
-            (cur.workspaces[workspaceKey].approved[m.sig].hits || 0) + 1;
-          cur.workspaces[workspaceKey].approved[m.sig].lastApprovedAt = now;
+        } else if (srcKind === 'workspace' && workspaceKey && cur.workspaces?.[workspaceKey]?.approved?.[targetSig]) {
+          cur.workspaces[workspaceKey].approved[targetSig].hits =
+            (cur.workspaces[workspaceKey].approved[targetSig].hits || 0) + 1;
+          cur.workspaces[workspaceKey].approved[targetSig].lastApprovedAt = now;
           cur.workspaces[workspaceKey].updatedAt = now;
-        } else if (m.source === 'global' && cur.global?.[m.sig]) {
-          cur.global[m.sig].hits = (cur.global[m.sig].hits || 0) + 1;
-          cur.global[m.sig].lastApprovedAt = now;
+        } else if (srcKind === 'global' && cur.global?.[targetSig]) {
+          cur.global[targetSig].hits = (cur.global[targetSig].hits || 0) + 1;
+          cur.global[targetSig].lastApprovedAt = now;
         }
       }
       return cur;
@@ -362,12 +411,18 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
     });
   } else {
     const effectiveScope = config.scope === 'workspace' && !pending.workspaceKey ? 'session' : config.scope;
+    const learnedPrefix =
+      pending.toolCategory === 'files'
+        ? '已学习文件目录：'
+        : pending.toolCategory === 'mcp'
+          ? '已学习 MCP 工具：'
+          : '已学习命令族：';
     store.appendAudit({
       event: 'learned',
       tool: pending.toolName,
       scope: effectiveScope,
       signatures: pending.signatures,
-      explanation: `已学习命令族：${describeSignaturesZh(pending.signatures)}`,
+      explanation: `${learnedPrefix}${describeSignaturesZh(pending.signatures)}`,
       conversationId: pending.conversationId,
       workspaceKey: pending.workspaceKey || null,
       preview: pending.preview,
@@ -392,18 +447,18 @@ export function processHookPayload(payload, store, now = Date.now()) {
 }
 
 /**
- * Dry-run explain helper for CLI diagnostics & user transparency.
+ * Dry-run explain helper for any supported tool call (run_command, files, MCP).
  */
-export function explainCommand(commandLine, store, { conversationId = '', workspacePath = '' } = {}, now = Date.now()) {
+export function explainToolCall(toolCall, store, { conversationId = '', workspacePath = '', artifactDirectoryPath = '' } = {}, now = Date.now()) {
   const config = store.readConfig();
   const state = store.readState(now);
-  const analysis = analyzeToolCall(
-    { name: 'run_command', args: { CommandLine: commandLine } },
-    config,
-    { cwd: workspacePath, workspacePaths: workspacePath ? [workspacePath] : [] }
-  );
+  const analysis = analyzeToolCall(toolCall, config, {
+    cwd: workspacePath,
+    workspacePaths: workspacePath ? [workspacePath] : [],
+    artifactDirectoryPath,
+  });
 
-  const forceRule = analysis.safe
+  const forceRule = analysis.safe && !analysis.passThrough
     ? matchesAnyRule(analysis.signatures, analysis.preview, config.forceAsk)
     : null;
 
@@ -426,16 +481,20 @@ export function explainCommand(commandLine, store, { conversationId = '', worksp
     };
   });
 
-  let predictedDecision = 'allow (prompt on first run, then learn)';
+  const categoryEnabled = isToolCategoryEnabled(analysis.toolCategory, config);
+  let predictedDecision = 'ask (prompt on first run, then learn)';
   let explanation = '';
   if (!config.enabled) {
     predictedDecision = 'allow (plugin paused)';
     explanation = '插件已暂停，交由 Antigravity 默认策略处理';
-  } else if (!config.tools.run_command) {
-    predictedDecision = 'allow (run_command disabled)';
-    explanation = '终端命令合并已关闭，交由默认策略处理';
+  } else if (!categoryEnabled) {
+    predictedDecision = `allow (${analysis.toolCategory} disabled)`;
+    explanation = `${analysis.toolCategory} 合并策略已关闭，交由默认策略处理`;
+  } else if (analysis.passThrough) {
+    predictedDecision = 'allow (in-workspace pass-through)';
+    explanation = '工作区或当前对话产物目录内文件，零干扰直接交由 Antigravity 原生放行';
   } else if (!analysis.safe) {
-    predictedDecision = `allow (blocked by safety guard: ${analysis.blockedReason})`;
+    predictedDecision = `${config.explainOnPrompt ? 'ask' : 'allow'} (blocked by safety guard: ${analysis.blockedReason})`;
     explanation = buildDecisionReasonZh('blocked_guard', { blockedReason: analysis.blockedReason });
   } else if (forceRule) {
     predictedDecision = `${config.forceAskAction} (matched forceAsk rule: ${forceRule})`;
@@ -460,10 +519,15 @@ export function explainCommand(commandLine, store, { conversationId = '', worksp
   }
 
   return {
-    commandLine,
+    toolName: String(toolCall?.name || ''),
+    toolCategory: analysis.toolCategory,
+    preview: analysis.preview,
     mode: config.mode,
     scope: config.scope,
+    filePolicy: config.filePolicy,
+    mcpPolicy: config.mcpPolicy,
     safe: analysis.safe,
+    passThrough: Boolean(analysis.passThrough),
     blockedReason: analysis.blockedReason,
     blockedReasonZh: analysis.safe ? '' : describeBlockedReasonZh(analysis.blockedReason),
     explanation,
@@ -471,5 +535,21 @@ export function explainCommand(commandLine, store, { conversationId = '', worksp
     signatures: signatureStatus,
     segments: analysis.segmentDetails || [],
     predictedDecision,
+  };
+}
+
+/**
+ * Dry-run explain helper for CLI diagnostics & user transparency (run_command).
+ */
+export function explainCommand(commandLine, store, { conversationId = '', workspacePath = '' } = {}, now = Date.now()) {
+  const res = explainToolCall(
+    { name: 'run_command', args: { CommandLine: commandLine } },
+    store,
+    { conversationId, workspacePath },
+    now
+  );
+  return {
+    commandLine,
+    ...res,
   };
 }

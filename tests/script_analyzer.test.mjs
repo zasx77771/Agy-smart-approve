@@ -328,4 +328,20 @@ describe('Win10 auto mode: matcher & engine end-to-end', () => {
     }, store, t0 + 8200);
     assert.equal(nwOther.decision, 'ask');
   });
+
+  it('allows PowerShell string .Replace() and read-only Set-Location while still blocking FileInfo/File.Replace()', () => {
+    const safeStrReplace = `Get-ChildItem -Recurse -File 'E:\\Projects\\demo' | ForEach-Object { $_.FullName.Replace('E:\\Projects\\demo\\', '').Replace('\\', '/') }`;
+    assert.equal(analyzePowerShellScript(safeStrReplace).readonlySafe, true);
+
+    const safeSetLoc = `Set-Location 'E:\\Projects\\demo'; git status --short; Get-ChildItem`;
+    assert.equal(analyzePowerShellScript(safeSetLoc).readonlySafe, true);
+
+    // FileInfo.Replace and [IO.File]::Replace remain strictly blocked
+    assert.equal(analyzePowerShellScript(`$file.Replace('dest.txt', 'bak.txt')`).readonlySafe, false);
+    assert.equal(analyzePowerShellScript(`[System.IO.File]::Replace('a.txt', 'b.txt', 'c.txt')`).readonlySafe, false);
+    assert.equal(analyzePowerShellScript(`$_.FullName.Replace('a','b'); $_.Delete()`).readonlySafe, false);
+    // Set-Location combined with local script or destructive op still blocked
+    assert.equal(analyzePowerShellScript(`Set-Location 'E:\\Projects\\demo'; .\\install.ps1`).readonlySafe, false);
+    assert.equal(analyzePowerShellScript(`Set-Location 'E:\\Projects\\demo'; Remove-Item foo.txt`).readonlySafe, false);
+  });
 });

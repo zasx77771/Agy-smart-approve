@@ -17,7 +17,7 @@ cd Agy-smart-approve
 运行单元测试：
 
 ```powershell
-node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.test.mjs tests/script_analyzer.test.mjs
+node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.test.mjs tests/script_analyzer.test.mjs tests/files_mcp.test.mjs
 ```
 
 ## 工作原理
@@ -43,7 +43,7 @@ node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.te
 - 破坏性/提权/远程变更命令：`rm`/`Remove-Item`/`del`、`sudo`/`runas`/`icacls`/`reg`/`taskkill`/`Stop-Process`、`git push`/`git reset --hard`/`git clean`/`git branch -D`/`git rebase`/`git -c`、`npm publish`、`docker rm/rmi/run/exec`、`kubectl delete/apply`、`terraform apply/destroy`、`curl`/`Invoke-RestMethod` 的 `POST/PUT/DELETE/PATCH` 请求
 - 复合命令（`;` / `&&` / `||` / `|`）中只要包含任意一段未放行或危险语句，整条命令回退正常弹窗
 
-## 四档模式说明
+## 四档全局模式说明
 
 - **`auto`（默认・Win10 仿 Auto 模式）**：
   - **零点击自动放行**：纯只读查询、测试/Lint/类型检查命令，以及经静态安全分析确认为纯只读的多行 PowerShell 脚本（支持 `#` 注释、`$var`、`@(...)`、`$(...)`、只读 `.NET` 查询）、只读 `python -c` / `node -e` 与 `scratch/`/工作区内只读 `.py`/`.mjs` 脚本；
@@ -53,24 +53,50 @@ node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.te
 - **`strict`（保守）**：仅对只读查询、测试、Lint、类型检查类命令启用审一次合并同类，写操作与构建命令仍每次询问。
 - **`relaxed`（宽松）**：按主命令维度合并常规非高危子命令，仍保留全部高危/注入硬兜底。
 
+## 工作区外文件合并策略（`--file-policy`，默认开启 `files=on`）
+
+工作区内文件与当前对话产物目录（`artifactDirectoryPath`）**零干扰透传**，绝不触发额外弹窗。仅对工作区外文件启用以下 4 档可选策略，并内置凭据/密钥（`.ssh` / `.aws` / `.env` / `*.pem` / `*.key` / `credentials.json` / `config.json` / `mcp_config.json`）与系统/配置目录（`Windows` / `Program Files` / `.gemini/config`）硬拦截：
+
+| 策略 (`--file-policy`) | 外部读取 (`read_file`) | 外部写入/编辑 (`write_file` / `edit_file`) | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **`subtree`（默认）** | 首次确认目录后，同目录及子目录自动放行 | 首次确认目录后，同目录及子目录自动放行（读写严格隔离） | 跨仓阅读/协作编辑，安全与流畅兼顾（禁止盘符根/用户主目录级联） |
+| **`auto_read`** | `auto` 模式下非敏感外部文件零点击放行 | 首次确认目录后，同目录及子目录自动放行 | 频繁查阅外部源码与文档库 |
+| **`parent`** | 仅精确同父目录合并（不跨子目录） | `write_file` 与 `edit_file` 分开、仅精确同父目录合并 | 希望严格把控每个子目录边界 |
+| **`readonly_only`** | 仅精确同父目录合并（不跨子目录） | 永不自动合并，每次均弹窗确认 | 只信任外部读取，外部写入一律人工把关 |
+
+## MCP 工具分级与合并策略（`--mcp-policy`，默认开启 `mcp=on`）
+
+覆盖 `call_mcp_tool`、急切工具 `mcp_<server>_<tool>`（支持含下划线的服务名如 `agy-fast_fast`）以及 `list_resources` / `read_resource`：
+
+| 策略 (`--mcp-policy`) | 只读 MCP (`list/get/read/search/batch_search/...`) | 常规写 MCP (`create/update/edit/apply_edits/publish_artifact/...`) | 高危 MCP (`delete/drop/send/charge/deploy/share/exec/dsh_run/...`) |
+| :--- | :--- | :--- | :--- |
+| **`tiered`（默认）** | `auto` 模式下零点击自动放行 | 按 `server/tool` 首次确认后合并同类 | 硬拦截不自动学习，卡片显示中文风险说明 |
+| **`conservative`** | 首次确认后按 `server/tool` 合并 | 首次确认后按 `server/tool` 合并 | 硬拦截不自动学习 |
+| **`server`** | `auto` 模式下零点击自动放行 | 按 `server/*` 服务级合并 | 硬拦截不自动学习 |
+
+- **深度穿透校验**：调用 `agy-fast` 的 `run_checks` 时自动拆解并逐条校验内部 `commands`（全只读/测试直通，含高危命令直接拦截）；调用 `apply_edits` / `batch_search` / `read_slices` / `quick_outline` 时自动检测敏感路径及 `verify` 命令安全性。
+
 ## 常用 CLI 管理命令
 
 ```powershell
-# 查看状态
+# 查看状态（含文件策略与 MCP 策略）
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" status
 
-# 查看已学习的命令族与规则
+# 查看已学习的命令族、目录、MCP 工具与规则
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" list
 
-# 添加常驻白名单 / 强制每次询问黑名单
+# 添加常驻白名单 / 强制每次询问黑名单（支持 cmd: / file: / mcp:）
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" allow "git diff"
-node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" force-ask "npm install"
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" force-ask "mcp:gmail/*"
 
-# 切换为按项目 2 小时有效，并开启工作区外文件同目录合并
-node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --scope workspace --ttl 120 --files on
+# 切换外部文件策略与 MCP 策略
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --file-policy auto_read --mcp-policy tiered
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --scope workspace --ttl 120 --files on --mcp on
 
-# 演练某条命令的分组与决策结果
+# 演练命令 / 外部文件 / MCP 工具的分组与决策结果
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" explain "git log -n 5 | Select-Object -First 3"
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" explain --file "D:\docs\notes\a.md" --action read
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" explain --mcp "github/list_issues"
 
 # 查看自动放行审计日志 / 清空缓存 / 暂停与恢复
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" audit --limit 20

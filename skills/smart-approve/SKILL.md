@@ -1,6 +1,6 @@
 ---
 name: smart-approve
-description: 管理与查询 agy-smart-approve（Win10 仿 Auto 模式 + 相似审核合并插件：查看已放行的命令族、增删常驻白名单与强制弹窗规则、切换 auto/strict/balanced/relaxed 模式和 session/workspace/global 作用域、开启工作区外文件或 MCP 合并、暂停/恢复、清空缓存、演练命令分组以及查看自动放行审计日志）。当用户提到「相似审核」「合并审核」「自动放行」「Win10 auto模式」「smart-approve」「常驻白名单」「审核缓存」「审核审计日志」时触发。
+description: 管理与查询 agy-smart-approve（Win10 仿 Auto 模式 + 终端命令 / 工作区外文件 / MCP 相似审核合并插件：查看已放行的命令与目录/MCP 规则、增删常驻白名单与强制弹窗规则、切换 auto/strict/balanced/relaxed 模式、切换外部文件策略 subtree/auto_read/parent/readonly_only 与 MCP 策略 tiered/conservative/server、切换 session/workspace/global 作用域、暂停/恢复、清空缓存、演练命令/文件/MCP 分组以及查看自动放行审计日志）。当用户提到「相似审核」「合并审核」「自动放行」「Win10 auto模式」「smart-approve」「常驻白名单」「审核缓存」「审核审计日志」「文件合并策略」「MCP合并策略」时触发。
 ---
 
 # Smart Approve 插件管理指南
@@ -29,10 +29,12 @@ node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" <subcommand>
 | 切换有效期作用域（默认 `workspace` 当前项目 120 分钟 / `session` / `global`） | `node "...\src\cli.mjs" config --scope workspace --ttl 120` |
 | 开启或关闭自动中文命令解释 | `node "...\src\cli.mjs" config --explain on` |
 | 开启或关闭工作区外文件 / MCP 工具合并 | `node "...\src\cli.mjs" config --files on --mcp on` |
+| 切换工作区外文件合并策略（`subtree` 默认目录子树 / `auto_read` 外部只读直通 / `parent` 精确父目录 / `readonly_only` 仅合并外部只读） | `node "...\src\cli.mjs" config --file-policy subtree` |
+| 切换 MCP 合并策略（`tiered` 默认三层分级 / `conservative` 全部首审合并 / `server` 按服务宽松合并） | `node "...\src\cli.mjs" config --mcp-policy tiered` |
 | 暂停 / 恢复插件（不卸载插件本体） | `node "...\src\cli.mjs" pause` / `resume` |
 | 清空当前已学习的审核缓存 | `node "...\src\cli.mjs" clear --all` |
 | 查看最近的自动放行与学习审计日志 | `node "...\src\cli.mjs" audit --limit 20` |
-| 演练某条命令会被解析为哪个签名及是否自动放行 | `node "...\src\cli.mjs" explain "git diff src/a.ts"` |
+| 演练命令 / 外部文件 / MCP 工具的分组与决策结果 | `node "...\src\cli.mjs" explain "git diff src/a.ts"` / `explain --file "D:\docs\a.md" --action read` / `explain --mcp "github/list_issues"` |
 
 ## 使用建议与排障提示
 

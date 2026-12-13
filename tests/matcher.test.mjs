@@ -110,13 +110,17 @@ describe('matcher: files, mcp, and user patterns', () => {
     assert.equal(analyzeToolCall({ name: 'write_file', args: { Path: 'C:\\Users\\me\\.gemini\\config\\config.json' } }, cfg()).safe, false);
   });
 
-  it('extracts MCP signatures for lazy and eager tools', () => {
+  it('extracts MCP signatures for lazy, eager, compound-server, and resource tools', () => {
     const lazy = analyzeToolCall({ name: 'call_mcp_tool', args: { ServerName: 'github', ToolName: 'list_issues' } }, cfg());
     assert.deepEqual(lazy.signatures, ['mcp:github/list_issues']);
     const eager = analyzeToolCall({ name: 'mcp_github_list_issues', args: {} }, cfg());
     assert.deepEqual(eager.signatures, ['mcp:github/list_issues']);
-    const relaxed = analyzeToolCall({ name: 'call_mcp_tool', args: { ServerName: 'github', ToolName: 'list_issues' } }, cfg('relaxed'));
-    assert.deepEqual(relaxed.signatures, ['mcp:github/*']);
+    const compound = analyzeToolCall({ name: 'mcp_agy-fast_fast_batch_search', args: {} }, cfg());
+    assert.deepEqual(compound.signatures, ['mcp:agy-fast_fast/batch_search']);
+    const writeRelaxed = analyzeToolCall({ name: 'call_mcp_tool', args: { ServerName: 'github', ToolName: 'create_issue' } }, cfg('relaxed'));
+    assert.deepEqual(writeRelaxed.signatures, ['mcp:github/*']);
+    const resList = analyzeToolCall({ name: 'list_resources', args: { ServerName: 'notion' } }, cfg());
+    assert.deepEqual(resList.signatures, ['mcp:notion/list_resources']);
   });
 
   it('supports exact, glob wildcard, and regex user rules', () => {
