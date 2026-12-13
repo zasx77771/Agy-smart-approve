@@ -1,0 +1,12 @@
+# Runtime state, personal config, and audit logs
+.data/
+*.tmp
+*.log
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+node_modules/

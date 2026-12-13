@@ -1,0 +1,18 @@
+{
+  "name": "agy-smart-approve",
+  "displayName": "Smart Approve",
+  "version": "0.2.1",
+  "description": "Win10 Auto-like mode & smart batch approval for Antigravity: zero-click auto-approve for statically verified read-only/test commands, project-level approve-once learning for reversible writes, automatic Chinese command/risk explanations, and hard safety guards for destructive operations.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "MayAsteroidea",
+    "url": "https://github.com/zasx77771"
+  },
+  "homepage": "https://github.com/zasx77771/Agy-smart-approve",
+  "repository": "https://github.com/zasx77771/Agy-smart-approve",
+  "suggestedPrompts": [
+    "查看 agy-smart-approve 当前已合并放行的命令和审计日志",
+    "把 pytest 和 git diff 加入常驻自动放行白名单",
+    "把相似审核有效期切换为当前项目 2 小时有效"
+  ]
+}

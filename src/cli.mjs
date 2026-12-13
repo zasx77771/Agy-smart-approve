@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+/**
+ * Management CLI for agy-smart-approve.
+ * Inspect status, learned signatures, persistent allow/force-ask rules, audit logs, and explain commands.
+ */
+
+import { createStore } from './state_store.mjs';
+import { explainCommand } from './engine.mjs';
+import { analyzeToolCall } from './matcher.mjs';
+
+function parseFlags(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags };
+}
+
+function parseBoolFlag(val) {
+  const s = String(val).toLowerCase();
+  if (['on', 'true', '1', 'yes', 'enable', 'enabled'].includes(s)) return true;
+  if (['off', 'false', '0', 'no', 'disable', 'disabled'].includes(s)) return false;
+  return null;
+}
+
+/**
+ * Resolve friendly user inputs like `git diff` or `pytest` into canonical signature keys (`cmd:git:diff`, `cmd:pytest`).
+ */
+function normalizeRuleInput(raw, config) {
+  const s = String(raw || '').trim();
+  if (!s) return { rule: '', note: '' };
+  if (/^(?:cmd:|file:|mcp:|regex:)/i.test(s)) {
+    return { rule: s, note: '' };
+  }
+  if (s.includes('*')) {
+    return { rule: s.startsWith('cmd:') ? s : `cmd:${s}`, note: `normalized from "${s}"` };
+  }
+  const analysis = analyzeToolCall(
+    { name: 'run_command', args: { CommandLine: s } },
+    { ...config, mode: config.mode === 'strict' ? 'balanced' : config.mode }
+  );
+  if (analysis.safe && analysis.signatures.length === 1) {
+    return { rule: analysis.signatures[0], note: `resolved from "${s}"` };
+  }
+  return { rule: s, note: '' };
+}
+
+function fmtTime(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleString();
+}
+
+function printHelp() {
+  console.log(`agy-smart-approve CLI
+
+Usage:
+  node src/cli.mjs status [--json]
+  node src/cli.mjs list [--json]
+  node src/cli.mjs allow <signature-or-command>
+  node src/cli.mjs unallow <signature-or-command>
+  node src/cli.mjs force-ask <signature-or-command>
+  node src/cli.mjs unforce-ask <signature-or-command>
+  node src/cli.mjs never <pattern>
+  node src/cli.mjs unnever <pattern>
+  node src/cli.mjs config [--mode auto|strict|balanced|relaxed] [--scope workspace|session|global] [--ttl <min>] [--files on|off] [--mcp on|off] [--cmd on|off] [--learn on|off] [--explain on|off]
+  node src/cli.mjs pause | resume
+  node src/cli.mjs clear [--session <id> | --workspace | --global | --all]
+  node src/cli.mjs audit [--limit 20] [--json]
+  node src/cli.mjs explain "<command>" [--session <id>] [--workspace <path>] [--json]
+`);
+}
+
+function main() {
+  const { positional, flags } = parseFlags(process.argv.slice(2));
+  const cmd = (positional[0] || 'status').toLowerCase();
+  const store = createStore();
+  const asJson = Boolean(flags.json);
+
+  if (cmd === 'help' || cmd === '-h' || flags.help) {
+    printHelp();
+    return;
+  }
+
+  if (cmd === 'status') {
+    const config = store.readConfig();
+    const state = store.readState();
+    const sessionCount = Object.keys(state.sessions).length;
+    const learnedSessionSigs = Object.values(state.sessions).reduce(
+      (sum, s) => sum + Object.keys(s.approved || {}).length,
+      0
+    );
+    const learnedWsSigs = Object.values(state.workspaces).reduce(
+      (sum, w) => sum + Object.keys(w.approved || {}).length,
+      0
+    );
+    const learnedGlobalSigs = Object.keys(state.global || {}).length;
+
+    const summary = {
+      dataDir: store.dataDir,
+      enabled: config.enabled,
+      mode: config.mode,
+      scope: config.scope,
+      workspaceTtlMinutes: config.workspaceTtlMinutes,
+      learnFromApprovals: config.learnFromApprovals,
+      tools: config.tools,
+      persistentAllowCount: config.persistentAllow.length,
+      forceAskCount: config.forceAsk.length,
+      neverAutoApproveCount: config.neverAutoApprove.length,
+      activeSessions: sessionCount,
+      learnedSignatures: {
+        sessions: learnedSessionSigs,
+        workspaces: learnedWsSigs,
+        global: learnedGlobalSigs,
+      },
+    };
+
+    if (asJson) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+
+    console.log(`agy-smart-approve (${config.enabled ? 'ACTIVE' : 'PAUSED'})`);
+    console.log(`  Data Dir    : ${store.dataDir}`);
+    console.log(`  Mode        : ${config.mode}`);
+    console.log(`  Scope       : ${config.scope}${config.scope === 'workspace' ? ` (TTL ${config.workspaceTtlMinutes}m)` : ''}`);
+    console.log(`  Auto-Learn  : ${config.learnFromApprovals ? 'on' : 'off'}`);
+    console.log(`  Auto-Explain: ${config.explainOnPrompt ? 'on' : 'off'}`);
+    console.log(`  Tools       : run_command=${config.tools.run_command ? 'on' : 'off'}, files=${config.tools.files ? 'on' : 'off'}, mcp=${config.tools.mcp ? 'on' : 'off'}`);
+    console.log(`  Rules       : persistentAllow=${config.persistentAllow.length}, forceAsk=${config.forceAsk.length}, neverAutoApprove=${config.neverAutoApprove.length}`);
+    console.log(`  Learned     : sessions=${learnedSessionSigs} (across ${sessionCount} conv), workspaces=${learnedWsSigs}, global=${learnedGlobalSigs}`);
+    return;
+  }
+
+  if (cmd === 'list') {
+    const config = store.readConfig();
+    const state = store.readState();
+    if (asJson) {
+      console.log(JSON.stringify({ config, state }, null, 2));
+      return;
+    }
+
+    console.log('=== Persistent Allow Rules ===');
+    if (config.persistentAllow.length === 0) console.log('  (none)');
+    for (const r of config.persistentAllow) console.log(`  - ${r}`);
+
+    console.log('\n=== Force-Ask Rules ===');
+    if (config.forceAsk.length === 0) console.log('  (none)');
+    for (const r of config.forceAsk) console.log(`  - ${r}`);
+
+    console.log('\n=== Never-Auto-Approve Patterns ===');
+    if (config.neverAutoApprove.length === 0) console.log('  (none)');
+    for (const r of config.neverAutoApprove) console.log(`  - ${r}`);
+
+    console.log('\n=== Learned (Sessions) ===');
+    const sessEntries = Object.entries(state.sessions);
+    if (sessEntries.length === 0) console.log('  (none)');
+    for (const [convId, sess] of sessEntries) {
+      console.log(`  Session ${convId.slice(0, 12)}... (updated ${fmtTime(sess.updatedAt)}):`);
+      for (const [sig, rec] of Object.entries(sess.approved || {})) {
+        console.log(`    - ${sig} [hits=${rec.hits || 0}] sample="${rec.sample || ''}"`);
+      }
+    }
+
+    console.log('\n=== Learned (Workspaces) ===');
+    const wsEntries = Object.entries(state.workspaces);
+    if (wsEntries.length === 0) console.log('  (none)');
+    for (const [wsKey, ws] of wsEntries) {
+      console.log(`  Workspace ${wsKey}:`);
+      for (const [sig, rec] of Object.entries(ws.approved || {})) {
+        console.log(`    - ${sig} [hits=${rec.hits || 0}, expires=${fmtTime(rec.expiresAt)}] sample="${rec.sample || ''}"`);
+      }
+    }
+
+    console.log('\n=== Learned (Global) ===');
+    const globalEntries = Object.entries(state.global || {});
+    if (globalEntries.length === 0) console.log('  (none)');
+    for (const [sig, rec] of globalEntries) {
+      console.log(`  - ${sig} [hits=${rec.hits || 0}] sample="${rec.sample || ''}"`);
+    }
+    return;
+  }
+
+  if (cmd === 'pause' || cmd === 'resume') {
+    const enabled = cmd === 'resume';
+    store.updateConfig((c) => {
+      c.enabled = enabled;
+      return c;
+    });
+    console.log(`agy-smart-approve is now ${enabled ? 'ACTIVE' : 'PAUSED'}.`);
+    return;
+  }
+
+  if (cmd === 'allow' || cmd === 'unallow' || cmd === 'force-ask' || cmd === 'unforce-ask' || cmd === 'never' || cmd === 'unnever') {
+    const rawInput = positional.slice(1).join(' ').trim();
+    if (!rawInput) {
+      console.error(`Missing argument for "${cmd}".`);
+      process.exit(1);
+    }
+    const config = store.readConfig();
+    const isNever = cmd === 'never' || cmd === 'unnever';
+    const { rule, note } = isNever ? { rule: rawInput, note: '' } : normalizeRuleInput(rawInput, config);
+    const field = cmd.includes('force-ask') ? 'forceAsk' : isNever ? 'neverAutoApprove' : 'persistentAllow';
+    const isAdd = !cmd.startsWith('un');
+
+    store.updateConfig((c) => {
+      const list = new Set(c[field] || []);
+      if (isAdd) {
+        list.add(rule);
+      } else {
+        list.delete(rule);
+        list.delete(rawInput);
+      }
+      c[field] = [...list];
+      return c;
+    });
+    console.log(`${isAdd ? 'Added' : 'Removed'} ${field}: ${rule}${note ? ` (${note})` : ''}`);
+    return;
+  }
+
+  if (cmd === 'config') {
+    const updated = store.updateConfig((c) => {
+      if (flags.mode && ['auto', 'strict', 'balanced', 'relaxed'].includes(String(flags.mode))) {
+        c.mode = String(flags.mode);
+      }
+      if (flags.scope && ['session', 'workspace', 'global'].includes(String(flags.scope))) {
+        c.scope = String(flags.scope);
+      }
+      if (flags.ttl !== undefined) {
+        const ttl = Number(flags.ttl);
+        if (Number.isFinite(ttl) && ttl > 0) c.workspaceTtlMinutes = Math.floor(ttl);
+      }
+      if (flags.files !== undefined) {
+        const b = parseBoolFlag(flags.files);
+        if (b !== null) c.tools.files = b;
+      }
+      if (flags.mcp !== undefined) {
+        const b = parseBoolFlag(flags.mcp);
+        if (b !== null) c.tools.mcp = b;
+      }
+      if (flags.cmd !== undefined) {
+        const b = parseBoolFlag(flags.cmd);
+        if (b !== null) c.tools.run_command = b;
+      }
+      if (flags.learn !== undefined) {
+        const b = parseBoolFlag(flags.learn);
+        if (b !== null) c.learnFromApprovals = b;
+      }
+      if (flags.explain !== undefined) {
+        const b = parseBoolFlag(flags.explain);
+        if (b !== null) c.explainOnPrompt = b;
+      }
+      return c;
+    });
+    console.log(JSON.stringify(updated, null, 2));
+    return;
+  }
+
+  if (cmd === 'clear') {
+    store.updateState((s) => {
+      if (flags.all || (!flags.session && !flags.workspace && !flags.global)) {
+        s.pending = {};
+        s.sessions = {};
+        s.workspaces = {};
+        s.global = {};
+      } else {
+        if (flags.session === true) {
+          s.sessions = {};
+        } else if (typeof flags.session === 'string') {
+          delete s.sessions[flags.session];
+        }
+        if (flags.workspace) s.workspaces = {};
+        if (flags.global) s.global = {};
+      }
+      return s;
+    });
+    console.log('Cleared learned approval cache.');
+    return;
+  }
+
+  if (cmd === 'audit') {
+    const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 20;
+    const rows = store.readAudit(limit);
+    if (asJson) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    if (rows.length === 0) {
+      console.log('No audit entries yet.');
+      return;
+    }
+    for (const r of rows) {
+      const sigs = Array.isArray(r.signatures) ? r.signatures.join(', ') : r.reason || '';
+      const exp = r.explanation ? ` | ${r.explanation}` : '';
+      console.log(`[${r.ts || '-'}] ${r.event || 'event'} | ${r.tool || '-'} | ${sigs}${exp} | ${r.preview || ''}`);
+    }
+    return;
+  }
+
+  if (cmd === 'explain') {
+    const commandLine = positional.slice(1).join(' ').trim();
+    if (!commandLine) {
+      console.error('Usage: node src/cli.mjs explain "<command>"');
+      process.exit(1);
+    }
+    const res = explainCommand(commandLine, store, {
+      conversationId: typeof flags.session === 'string' ? flags.session : '',
+      workspacePath: typeof flags.workspace === 'string' ? flags.workspace : process.cwd(),
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`Command   : ${res.commandLine}`);
+    console.log(`Mode/Scope: ${res.mode} / ${res.scope}`);
+    console.log(`Safe      : ${res.safe}${res.blockedReason ? ` (${res.blockedReason})` : ''}`);
+    console.log(`Explain   : ${res.explanation}`);
+    console.log(`Decision  : ${res.predictedDecision}`);
+    if (res.signatures.length > 0) {
+      console.log('Signatures:');
+      for (const s of res.signatures) {
+        console.log(`  - ${s.signature} -> ${s.approved ? `APPROVED (${s.source}${s.rule ? ': ' + s.rule : ''})` : 'not yet approved'}`);
+      }
+    }
+    return;
+  }
+
+  console.error(`Unknown subcommand: ${cmd}`);
+  printHelp();
+  process.exit(1);
+}
+
+main();
