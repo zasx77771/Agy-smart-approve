@@ -288,6 +288,7 @@ function main() {
         s.sessions = {};
         s.workspaces = {};
         s.global = {};
+        delete s.globalCrossFileSeen;
       } else {
         if (flags.session === true) {
           s.sessions = {};
@@ -295,7 +296,10 @@ function main() {
           delete s.sessions[flags.session];
         }
         if (flags.workspace) s.workspaces = {};
-        if (flags.global) s.global = {};
+        if (flags.global) {
+          s.global = {};
+          delete s.globalCrossFileSeen;
+        }
       }
       return s;
     });

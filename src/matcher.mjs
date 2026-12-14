@@ -6,6 +6,7 @@
  * - call_mcp_tool / mcp_* (optional, grouped by server/tool or server/*)
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseCommandLine } from './command_parser.mjs';
@@ -819,6 +820,243 @@ export function isSubtreeEligibleDir(dirPath) {
   return true;
 }
 
+const MAX_ANCHOR_WALK_DEPTH = 16;
+
+const VCS_ROOT_MARKERS = ['.git', '.hg', '.svn'];
+
+const PROJECT_MANIFEST_MARKERS = [
+  'settings.gradle',
+  'settings.gradle.kts',
+  'pnpm-workspace.yaml',
+  'package.json',
+  'pyproject.toml',
+  'Cargo.toml',
+  'go.mod',
+  'pom.xml',
+  'pubspec.yaml',
+  'plugin.json',
+  'composer.json',
+  'Gemfile',
+  'mix.exs',
+  'CMakeLists.txt',
+];
+
+const SOFT_DOC_PROJECT_MARKERS = ['AGENTS.md', 'CLAUDE.md'];
+
+// Broad, multi-app, or credential-bearing home dot-directories that MUST NOT
+// be anchored as a single tool root. Any other non-sensitive `~/.<tool>` root
+// (e.g. `~/.codex`, `~/.cargo`, `~/.gradle`) can consolidate read-only approvals
+// while still enforcing SENSITIVE_PATH_PATTERNS on every file read.
+const EXCLUDED_HOME_DOT_DIRS = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  '.password-store',
+  '.pki',
+  '.config',
+  '.local',
+  '.cache',
+  '.gemini',
+  '.vscode',
+  '.vscode-insiders',
+]);
+
+function hasAnyMarker(dirFsPath, markers) {
+  for (const marker of markers) {
+    try {
+      if (fs.existsSync(path.join(dirFsPath, marker))) return true;
+    } catch {
+      // ignore permission/stat errors
+    }
+  }
+  return false;
+}
+
+function isSafeDevToolHomeDir(normDir) {
+  if (!normDir) return false;
+  const checkDotName = (dotName) => {
+    const lower = String(dotName || '').toLowerCase();
+    if (!lower.startsWith('.') || lower === '.' || lower === '..') return false;
+    return !EXCLUDED_HOME_DOT_DIRS.has(lower);
+  };
+
+  const winMatch = normDir.match(/^[a-z]:\/users\/[^/]+\/(\.[^/]+)$/i);
+  if (winMatch && checkDotName(winMatch[1])) {
+    return true;
+  }
+  const posixMatch = normDir.match(/^\/(?:users|home)\/[^/]+\/(\.[^/]+)$/i);
+  if (posixMatch && checkDotName(posixMatch[1])) {
+    return true;
+  }
+  try {
+    const home = normalizePathKey(os.homedir());
+    if (home && normDir.startsWith(`${home}/`)) {
+      const rel = normDir.slice(home.length + 1);
+      if (!rel.includes('/') && checkDotName(rel)) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore homedir lookup errors
+  }
+  return false;
+}
+
+function isDeepEnoughForSoftDocMarker(normDir) {
+  if (!normDir) return false;
+  try {
+    const home = normalizePathKey(os.homedir());
+    if (home && normDir.startsWith(`${home}/`)) {
+      const segs = normDir.slice(home.length + 1).split('/').filter(Boolean);
+      return segs.length >= 2;
+    }
+  } catch {
+    // ignore homedir lookup errors
+  }
+  const winUserMatch = normDir.match(/^[a-z]:\/users\/[^/]+\/(.+)$/i);
+  if (winUserMatch) {
+    return winUserMatch[1].split('/').filter(Boolean).length >= 2;
+  }
+  const posixUserMatch = normDir.match(/^\/(?:users|home)\/[^/]+\/(.+)$/i);
+  if (posixUserMatch) {
+    return posixUserMatch[1].split('/').filter(Boolean).length >= 2;
+  }
+  const winDriveMatch = normDir.match(/^[a-z]:\/(.+)$/i);
+  if (winDriveMatch) {
+    return winDriveMatch[1].split('/').filter(Boolean).length >= 2;
+  }
+  if (normDir.startsWith('/')) {
+    return normDir.slice(1).split('/').filter(Boolean).length >= 2;
+  }
+  return false;
+}
+
+/**
+ * Resolve the logical read-only anchor directory for an external file under `subtree` policy.
+ * Walks upward (bounded and guarded by `isSubtreeEligibleDir`) to anchor reads to:
+ * 1. Nearest VCS repository root (`.git` dir or worktree file, `.hg`, `.svn`)
+ * 2. Non-sensitive dev-tool home root (`~/.<tool>`, excluding broad/credential roots like `~/.ssh`, `~/.config`, `~/.gemini`)
+ * 3. Nearest project / package / plugin manifest root (`package.json`, `settings.gradle*`, `pyproject.toml`, `plugin.json`, etc.)
+ * Falls back to direct parent directory when no logical root applies.
+ */
+export function resolveExternalReadAnchorDir(rawPath) {
+  const resolvedDir = path.resolve(path.dirname(String(rawPath || '')));
+  const startNorm = normalizePathKey(resolvedDir);
+  if (!startNorm || !isSubtreeEligibleDir(startNorm)) {
+    return { anchorDir: startNorm, anchorKind: 'parent', anchored: false };
+  }
+
+  const chain = [];
+  let curFs = resolvedDir;
+  for (let depth = 0; depth <= MAX_ANCHOR_WALK_DEPTH; depth++) {
+    const curNorm = normalizePathKey(curFs);
+    if (!curNorm || !isSubtreeEligibleDir(curNorm)) break;
+    chain.push({ fsPath: curFs, norm: curNorm });
+    const nextFs = path.dirname(curFs);
+    if (!nextFs || nextFs === curFs) break;
+    curFs = nextFs;
+  }
+
+  let startDirExists = false;
+  try {
+    startDirExists = fs.existsSync(resolvedDir);
+  } catch {
+    startDirExists = false;
+  }
+
+  if (startDirExists) {
+    for (const entry of chain) {
+      if (hasAnyMarker(entry.fsPath, VCS_ROOT_MARKERS)) {
+        return {
+          anchorDir: entry.norm,
+          anchorKind: 'repo',
+          anchored: entry.norm !== startNorm,
+        };
+      }
+    }
+  }
+
+  for (const entry of chain) {
+    if (isSafeDevToolHomeDir(entry.norm)) {
+      return {
+        anchorDir: entry.norm,
+        anchorKind: 'tool_root',
+        anchored: entry.norm !== startNorm,
+      };
+    }
+  }
+
+  if (startDirExists) {
+    for (const entry of chain) {
+      if (hasAnyMarker(entry.fsPath, PROJECT_MANIFEST_MARKERS)) {
+        return {
+          anchorDir: entry.norm,
+          anchorKind: 'project',
+          anchored: entry.norm !== startNorm,
+        };
+      }
+    }
+    for (const entry of chain) {
+      if (isDeepEnoughForSoftDocMarker(entry.norm) && hasAnyMarker(entry.fsPath, SOFT_DOC_PROJECT_MARKERS)) {
+        return {
+          anchorDir: entry.norm,
+          anchorKind: 'project',
+          anchored: entry.norm !== startNorm,
+        };
+      }
+    }
+  }
+
+  return { anchorDir: startNorm, anchorKind: 'parent', anchored: false };
+}
+
+/**
+ * Compute eligible cross-repo relative-file candidates for an external `read_file` call.
+ * Only generated when both the repo dir and its parent container pass `isSubtreeEligibleDir`,
+ * preventing drive-root or user-home-wide cross-folder promotion.
+ */
+export function computeCrossRepoCandidates(rawPath, anchorDir, anchorKind) {
+  const normFile = normalizePathKey(rawPath);
+  if (!normFile || !anchorDir) return [];
+  // Dev-tool home roots (~/.<tool>) already consolidate under the tool root itself
+  if (anchorKind === 'tool_root') return [];
+
+  const candidates = [];
+  const seen = new Set();
+
+  const addCandidate = (repoDir) => {
+    if (!repoDir || !isSubtreeEligibleDir(repoDir)) return;
+    if (!normFile.startsWith(`${repoDir}/`)) return;
+    const relPath = normFile.slice(repoDir.length + 1);
+    if (!relPath) return;
+    const container = path.posix.dirname(repoDir);
+    if (!container || container === repoDir || !isSubtreeEligibleDir(container)) return;
+    const crossSig = `file:read-cross:${container}/*/${relPath}`;
+    if (seen.has(crossSig)) return;
+    seen.add(crossSig);
+    candidates.push({ container, repoDir, relPath, crossSig });
+  };
+
+  if (anchorKind === 'repo' || anchorKind === 'project') {
+    addCandidate(anchorDir);
+  } else {
+    // Fallback when no VCS/manifest marker exists on disk:
+    // 1. <container>/<sibling-dir>/<filename>
+    addCandidate(anchorDir);
+    // 2. <container>/<sibling-dir>/<subdir>/<filename> (e.g. <proj>/.github/ci.yml)
+    const parentOfAnchor = path.posix.dirname(anchorDir);
+    if (parentOfAnchor && parentOfAnchor !== anchorDir) {
+      addCandidate(parentOfAnchor);
+    }
+  }
+
+  return candidates;
+}
+
 function isSensitiveNormalizedPath(normPath) {
   if (!normPath) return false;
   for (const re of SENSITIVE_PATH_PATTERNS) {
@@ -1271,9 +1509,26 @@ export function analyzeToolCall(toolCall, config, context = {}) {
 
     const parentDir = normalizePathKey(path.dirname(rawPath));
     const useSubtree = filePolicy === 'subtree' || filePolicy === 'auto_read';
-    const sig = useSubtree
+    const rawSig = useSubtree
       ? `file:${isRead ? 'read' : 'write'}:${parentDir}`
       : `file:${name}:${parentDir}`;
+
+    let sig = rawSig;
+    let anchorKind = 'parent';
+    let anchorDir = parentDir;
+    if (isRead && useSubtree) {
+      const resolved = resolveExternalReadAnchorDir(rawPath);
+      if (resolved.anchorDir) {
+        anchorDir = resolved.anchorDir;
+        sig = `file:read:${anchorDir}`;
+        anchorKind = resolved.anchorKind;
+      }
+    }
+
+    const crossRepoCandidates =
+      isRead && filePolicy === 'subtree'
+        ? computeCrossRepoCandidates(rawPath, anchorDir, anchorKind)
+        : [];
 
     return {
       toolCategory: 'files',
@@ -1283,6 +1538,9 @@ export function analyzeToolCall(toolCall, config, context = {}) {
         isRead &&
         (filePolicy === 'auto_read' || isTrustedAntigravityReadonlyDocPath(norm)),
       allowSubtree: useSubtree,
+      anchorKind,
+      rawSignature: rawSig !== sig ? rawSig : null,
+      crossRepoCandidates,
       tier: isRead ? 'readonly' : 'write',
       blockedReason: null,
       signatures: [sig],

@@ -109,6 +109,51 @@ function findApprovalSource(signature, ctx) {
   return null;
 }
 
+function findCrossRepoApproval(candidates, ctx) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  for (const cand of candidates) {
+    const hit = findExactApprovalSource(cand.crossSig, ctx);
+    if (hit) {
+      return {
+        ...hit,
+        source: hit.source === 'persistent' ? 'persistent' : `${hit.source}_cross_repo`,
+        baseSource: hit.source,
+        matchedSig: cand.crossSig,
+        crossCandidate: cand,
+      };
+    }
+  }
+  return null;
+}
+
+function findPendingCrossRepoPromotion(candidates, { config, state, conversationId, workspaceKey, now }) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const buckets = [];
+  if (config.scope === 'global' && state.globalCrossFileSeen) {
+    buckets.push(state.globalCrossFileSeen);
+  }
+  if (workspaceKey && (config.scope === 'workspace' || config.scope === 'global')) {
+    const wsSeen = state.workspaces?.[workspaceKey]?.crossFileSeen;
+    if (wsSeen) buckets.push(wsSeen);
+  }
+  if (conversationId) {
+    const sessSeen = state.sessions?.[conversationId]?.crossFileSeen;
+    if (sessSeen) buckets.push(sessSeen);
+  }
+
+  for (const cand of candidates) {
+    for (const seenMap of buckets) {
+      const rec = seenMap?.[cand.crossSig];
+      if (!rec || (rec.expiresAt && rec.expiresAt <= now)) continue;
+      const repos = Array.isArray(rec.repos) ? rec.repos : [];
+      if (repos.some((r) => r && r !== cand.repoDir)) {
+        return cand;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Evaluate a PreToolUse payload and return the official hook JSON response.
  */
@@ -177,7 +222,13 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
   }
 
   // 2. Explicit forceAsk rule -> always prompt, never learn (overrides Win10 auto mode too!)
-  const forceRule = matchesAnyRule(analysis.signatures, analysis.preview, config.forceAsk);
+  const crossSigs = (analysis.crossRepoCandidates || []).map((c) => c.crossSig);
+  const ruleCheckSigs = [
+    ...analysis.signatures,
+    ...(analysis.rawSignature ? [analysis.rawSignature] : []),
+    ...crossSigs,
+  ];
+  const forceRule = matchesAnyRule(ruleCheckSigs, analysis.preview, config.forceAsk);
   if (forceRule) {
     const reasonZh = buildDecisionReasonZh('force_ask', {
       rule: forceRule,
@@ -236,7 +287,13 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
   let allApproved = true;
 
   for (const sig of analysis.signatures) {
-    const hit = findApprovalSource(sig, { config, state, conversationId, workspaceKey, now });
+    let hit = findApprovalSource(sig, { config, state, conversationId, workspaceKey, now });
+    if (!hit && analysis.rawSignature && sig === analysis.signatures[0] && analysis.rawSignature !== sig) {
+      hit = findApprovalSource(analysis.rawSignature, { config, state, conversationId, workspaceKey, now });
+    }
+    if (!hit && sig === analysis.signatures[0] && analysis.crossRepoCandidates?.length > 0) {
+      hit = findCrossRepoApproval(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey, now });
+    }
     if (!hit) {
       allApproved = false;
       break;
@@ -270,19 +327,22 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       return cur;
     }, now);
 
+    const displaySigs = matchedSources.map((m) =>
+      String(m.matchedSig || '').startsWith('file:read-cross:') ? m.matchedSig : m.sig
+    );
     const reasonZh = buildDecisionReasonZh('auto_learned', {
-      signatures: analysis.signatures,
+      signatures: displaySigs,
       sources: matchedSources.map(m => m.source),
     });
     const auditExplanation = buildDecisionReasonZh(
       'auto_learned',
-      { signatures: analysis.signatures, sources: matchedSources.map(m => m.source) },
+      { signatures: displaySigs, sources: matchedSources.map(m => m.source) },
       { withBadge: false }
     );
     store.appendAudit({
       event: 'auto_approve',
       tool: toolName,
-      signatures: analysis.signatures,
+      signatures: displaySigs,
       sources: matchedSources.map(m => m.source),
       explanation: auditExplanation,
       conversationId,
@@ -297,12 +357,18 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
   }
 
   // 4. Not yet approved -> record pending for PostToolUse learning, delegate to default policy with Chinese explanation
+  const pendingCrossPromotion = config.learnFromApprovals
+    ? findPendingCrossRepoPromotion(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey, now })
+    : null;
+
   if (config.learnFromApprovals && toolCallId) {
     store.updateState((cur) => {
       cur.pending[toolCallId] = {
         signatures: analysis.signatures,
         toolName,
         toolCategory: analysis.toolCategory,
+        anchorKind: analysis.anchorKind || null,
+        crossRepoCandidates: analysis.crossRepoCandidates || [],
         preview: analysis.preview,
         conversationId,
         workspaceKey,
@@ -314,6 +380,8 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
 
   const firstReasonZh = buildDecisionReasonZh('first_confirm', {
     signatures: analysis.signatures,
+    anchorKind: analysis.anchorKind || null,
+    willPromoteCrossSig: pendingCrossPromotion?.crossSig || null,
     scope: config.scope,
     ttlMinutes: config.workspaceTtlMinutes,
     hasWorkspace: Boolean(workspaceKey),
@@ -348,6 +416,7 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
 
   const errorMsg = String(payload?.error || '');
   const wasRejected = Boolean(errorMsg) && REJECTION_ERROR_RE.test(errorMsg);
+  const promotedCrossSigs = [];
 
   store.updateState((cur) => {
     delete cur.pending[toolCallId];
@@ -357,12 +426,7 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
 
     const ttlMs = (config.workspaceTtlMinutes || 120) * 60 * 1000;
 
-    for (const sig of pending.signatures || []) {
-      // Never learn a signature pinned to forceAsk
-      if (matchesAnyRule([sig], pending.preview, config.forceAsk)) {
-        continue;
-      }
-
+    const writeApprovedSig = (sig) => {
       const record = {
         firstApprovedAt: now,
         lastApprovedAt: now,
@@ -386,7 +450,6 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
           : { ...record, expiresAt: now + ttlMs };
         cur.workspaces[wsKey].updatedAt = now;
       } else {
-        // Session scope (or fallback when conversation has no active workspace)
         const convId = pending.conversationId || '__default_session__';
         if (!cur.sessions[convId]) {
           cur.sessions[convId] = { updatedAt: now, approved: {} };
@@ -396,6 +459,70 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
           ? { ...existing, lastApprovedAt: now, sample: pending.preview }
           : record;
         cur.sessions[convId].updatedAt = now;
+      }
+    };
+
+    for (const sig of pending.signatures || []) {
+      // Never learn a signature pinned to forceAsk
+      if (matchesAnyRule([sig], pending.preview, config.forceAsk)) {
+        continue;
+      }
+      writeApprovedSig(sig);
+    }
+
+    // Track cross-repo same-file read candidates; auto-promote once 2 distinct sibling repos are approved
+    if (Array.isArray(pending.crossRepoCandidates) && pending.crossRepoCandidates.length > 0) {
+      let seenContainer;
+      let approvedBucket;
+      if (config.scope === 'global') {
+        if (!cur.globalCrossFileSeen || typeof cur.globalCrossFileSeen !== 'object') {
+          cur.globalCrossFileSeen = {};
+        }
+        seenContainer = cur.globalCrossFileSeen;
+        approvedBucket = cur.global;
+      } else if (config.scope === 'workspace' && pending.workspaceKey) {
+        const wsKey = pending.workspaceKey;
+        if (!cur.workspaces[wsKey]) {
+          cur.workspaces[wsKey] = { updatedAt: now, approved: {} };
+        }
+        if (!cur.workspaces[wsKey].crossFileSeen || typeof cur.workspaces[wsKey].crossFileSeen !== 'object') {
+          cur.workspaces[wsKey].crossFileSeen = {};
+        }
+        seenContainer = cur.workspaces[wsKey].crossFileSeen;
+        approvedBucket = cur.workspaces[wsKey].approved;
+      } else {
+        const convId = pending.conversationId || '__default_session__';
+        if (!cur.sessions[convId]) {
+          cur.sessions[convId] = { updatedAt: now, approved: {} };
+        }
+        if (!cur.sessions[convId].crossFileSeen || typeof cur.sessions[convId].crossFileSeen !== 'object') {
+          cur.sessions[convId].crossFileSeen = {};
+        }
+        seenContainer = cur.sessions[convId].crossFileSeen;
+        approvedBucket = cur.sessions[convId].approved;
+      }
+
+      for (const cand of pending.crossRepoCandidates) {
+        if (!cand?.crossSig || !cand?.repoDir) continue;
+        if (matchesAnyRule([cand.crossSig], pending.preview, config.forceAsk)) continue;
+
+        const existing = seenContainer[cand.crossSig];
+        const repos = new Set(Array.isArray(existing?.repos) ? existing.repos : []);
+        repos.add(cand.repoDir);
+        const repoList = [...repos];
+
+        seenContainer[cand.crossSig] =
+          config.scope === 'workspace' && pending.workspaceKey
+            ? { repos: repoList, updatedAt: now, expiresAt: now + ttlMs }
+            : { repos: repoList, updatedAt: now };
+
+        if (repoList.length >= 2) {
+          const wasAlreadyApproved = Boolean(approvedBucket?.[cand.crossSig]);
+          writeApprovedSig(cand.crossSig);
+          if (!wasAlreadyApproved) {
+            promotedCrossSigs.push(cand.crossSig);
+          }
+        }
       }
     }
 
@@ -413,9 +540,16 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
     });
   } else {
     const effectiveScope = config.scope === 'workspace' && !pending.workspaceKey ? 'session' : config.scope;
+    const learnedSigs = [...(pending.signatures || []), ...promotedCrossSigs];
     const learnedPrefix =
       pending.toolCategory === 'files'
-        ? '已学习文件目录：'
+        ? pending.anchorKind === 'repo'
+          ? '已学习外部仓库只读根：'
+          : pending.anchorKind === 'tool_root'
+            ? '已学习外部工具只读根：'
+            : pending.anchorKind === 'project'
+              ? '已学习外部项目只读根：'
+              : '已学习文件目录：'
         : pending.toolCategory === 'mcp'
           ? '已学习 MCP 工具：'
           : '已学习命令族：';
@@ -423,8 +557,8 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
       event: 'learned',
       tool: pending.toolName,
       scope: effectiveScope,
-      signatures: pending.signatures,
-      explanation: `${learnedPrefix}${describeSignaturesZh(pending.signatures)}`,
+      signatures: learnedSigs,
+      explanation: `${learnedPrefix}${describeSignaturesZh(learnedSigs)}`,
       conversationId: pending.conversationId,
       workspaceKey: pending.workspaceKey || null,
       preview: pending.preview,
@@ -460,12 +594,18 @@ export function explainToolCall(toolCall, store, { conversationId = '', workspac
     artifactDirectoryPath,
   });
 
+  const crossSigs = (analysis.crossRepoCandidates || []).map((c) => c.crossSig);
+  const ruleCheckSigs = [
+    ...analysis.signatures,
+    ...(analysis.rawSignature ? [analysis.rawSignature] : []),
+    ...crossSigs,
+  ];
   const forceRule = analysis.safe && !analysis.passThrough
-    ? matchesAnyRule(analysis.signatures, analysis.preview, config.forceAsk)
+    ? matchesAnyRule(ruleCheckSigs, analysis.preview, config.forceAsk)
     : null;
 
   const wsKey = workspacePath ? normalizePathKey(workspacePath) : '';
-  const signatureStatus = analysis.signatures.map((sig) => {
+  const signatureStatus = analysis.signatures.map((sig, idx) => {
     if (analysis.autoApproveImmediate) {
       return {
         signature: sig,
@@ -474,9 +614,15 @@ export function explainToolCall(toolCall, store, { conversationId = '', workspac
         rule: null,
       };
     }
-    const hit = findApprovalSource(sig, { config, state, conversationId, workspaceKey: wsKey, now });
+    let hit = findApprovalSource(sig, { config, state, conversationId, workspaceKey: wsKey, now });
+    if (!hit && idx === 0 && analysis.rawSignature && analysis.rawSignature !== sig) {
+      hit = findApprovalSource(analysis.rawSignature, { config, state, conversationId, workspaceKey: wsKey, now });
+    }
+    if (!hit && idx === 0 && analysis.crossRepoCandidates?.length > 0) {
+      hit = findCrossRepoApproval(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey: wsKey, now });
+    }
     return {
-      signature: sig,
+      signature: hit && String(hit.matchedSig || '').startsWith('file:read-cross:') ? hit.matchedSig : sig,
       approved: Boolean(hit),
       source: hit ? hit.source : null,
       rule: hit?.rule || null,
@@ -507,12 +653,17 @@ export function explainToolCall(toolCall, store, { conversationId = '', workspac
   } else if (signatureStatus.length > 0 && signatureStatus.every(s => s.approved)) {
     predictedDecision = 'auto_approve';
     explanation = buildDecisionReasonZh('auto_learned', {
-      signatures: analysis.signatures,
+      signatures: signatureStatus.map(s => s.signature),
       sources: signatureStatus.map(s => s.source),
     });
   } else {
+    const pendingCross = config.learnFromApprovals
+      ? findPendingCrossRepoPromotion(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey: wsKey, now })
+      : null;
     explanation = buildDecisionReasonZh('first_confirm', {
       signatures: analysis.signatures,
+      anchorKind: analysis.anchorKind || null,
+      willPromoteCrossSig: pendingCross?.crossSig || null,
       scope: config.scope,
       ttlMinutes: config.workspaceTtlMinutes,
       hasWorkspace: Boolean(wsKey),
@@ -528,6 +679,9 @@ export function explainToolCall(toolCall, store, { conversationId = '', workspac
     scope: config.scope,
     filePolicy: config.filePolicy,
     mcpPolicy: config.mcpPolicy,
+    anchorKind: analysis.anchorKind || null,
+    rawSignature: analysis.rawSignature || null,
+    crossRepoCandidates: analysis.crossRepoCandidates || [],
     safe: analysis.safe,
     passThrough: Boolean(analysis.passThrough),
     blockedReason: analysis.blockedReason,

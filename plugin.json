@@ -1,7 +1,7 @@
 {
   "name": "agy-smart-approve",
   "displayName": "Smart Approve",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Win10 Auto-like mode & smart batch approval for Antigravity across terminal commands, non-workspace files (selectable subtree/auto_read/parent/readonly_only policies), and MCP tools (tiered read-only/write/high-risk guards with deep run_checks inspection), with automatic Chinese risk explanations and project-level learning.",
   "logo": "assets/logo.svg",
   "author": {

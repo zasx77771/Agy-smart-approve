@@ -172,18 +172,30 @@ function pruneState(state, now = Date.now()) {
   }
   s.sessions = keptSessions;
 
-  // Prune expired workspace entries
+  // Prune expired workspace entries (approved signatures + cross-repo file trackers)
   for (const [wsKey, ws] of Object.entries(s.workspaces)) {
-    if (!ws || !ws.approved || typeof ws.approved !== 'object') {
+    if (!ws || typeof ws !== 'object') {
       delete s.workspaces[wsKey];
       continue;
     }
+    ws.approved = ws.approved && typeof ws.approved === 'object' ? ws.approved : {};
     for (const [sig, rec] of Object.entries(ws.approved)) {
       if (!rec || (rec.expiresAt && rec.expiresAt <= now)) {
         delete ws.approved[sig];
       }
     }
-    if (Object.keys(ws.approved).length === 0) {
+    if (ws.crossFileSeen && typeof ws.crossFileSeen === 'object') {
+      for (const [csig, rec] of Object.entries(ws.crossFileSeen)) {
+        if (!rec || (rec.expiresAt && rec.expiresAt <= now)) {
+          delete ws.crossFileSeen[csig];
+        }
+      }
+      if (Object.keys(ws.crossFileSeen).length === 0) {
+        delete ws.crossFileSeen;
+      }
+    }
+    const hasSeen = ws.crossFileSeen && Object.keys(ws.crossFileSeen).length > 0;
+    if (Object.keys(ws.approved).length === 0 && !hasSeen) {
       delete s.workspaces[wsKey];
     }
   }

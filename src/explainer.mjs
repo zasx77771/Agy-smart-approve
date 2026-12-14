@@ -218,6 +218,13 @@ export function describeSignatureZh(sig) {
     return `执行命令 (${rest})`;
   }
 
+  const crossFileMatch = s.match(/^file:read-cross:(.+)$/);
+  if (crossFileMatch) {
+    const pat = crossFileMatch[1];
+    const shortPat = pat.length > 52 ? `...${pat.slice(-49)}` : pat;
+    return `跨仓库读取同类文件 (${shortPat})`;
+  }
+
   const fileMatch = s.match(/^file:(read|write|read_file|write_file|edit_file):(.+)$/);
   if (fileMatch) {
     const kind = fileMatch[1];
@@ -263,10 +270,13 @@ export function describeSourceZh(source) {
   if (source === 'persistent_subtree') return '常驻白名单(上级目录)';
   if (source === 'workspace') return '本项目已学习';
   if (source === 'workspace_subtree') return '本项目已学习(上级目录)';
+  if (source === 'workspace_cross_repo') return '本项目已学习(跨仓库同类)';
   if (source === 'session') return '本会话已学习';
   if (source === 'session_subtree') return '本会话已学习(上级目录)';
+  if (source === 'session_cross_repo') return '本会话已学习(跨仓库同类)';
   if (source === 'global') return '全局已学习';
   if (source === 'global_subtree') return '全局已学习(上级目录)';
+  if (source === 'global_cross_repo') return '全局已学习(跨仓库同类)';
   return source || '已授权';
 }
 
@@ -296,7 +306,20 @@ export function buildDecisionReasonZh(kind, info = {}, { withBadge = true } = {}
   if (kind === 'first_confirm') {
     const desc = describeSignaturesZh(info.signatures);
     const scopeText = describeScopeZh(info.scope, info.ttlMinutes, info.hasWorkspace);
-    const suffix = info.learnFromApprovals ? ` ｜ 通过后同类自动放行（${scopeText}）` : '';
+    let learnText = '通过后同类自动放行';
+    if (info.anchorKind === 'repo') {
+      learnText = '通过后按仓库根目录自动放行只读';
+    } else if (info.anchorKind === 'tool_root') {
+      learnText = '通过后按工具根目录自动放行只读';
+    } else if (info.anchorKind === 'project') {
+      learnText = '通过后按项目根目录自动放行只读';
+    }
+    if (info.willPromoteCrossSig) {
+      const crossPat = String(info.willPromoteCrossSig).replace(/^file:read-cross:/, '');
+      const shortCross = crossPat.length > 42 ? `...${crossPat.slice(-39)}` : crossPat;
+      learnText = `${learnText}，并学习跨仓库同类只读 (${shortCross})`;
+    }
+    const suffix = info.learnFromApprovals ? ` ｜ ${learnText}（${scopeText}）` : '';
     return `${b('🟡')}首次确认 ｜ ${desc}${suffix}`;
   }
   return '';

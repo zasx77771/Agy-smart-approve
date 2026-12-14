@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/state_store.mjs';
 import { explainToolCall, processHookPayload } from '../src/engine.mjs';
-import { isSubtreeEligibleDir, parseEagerMcpName } from '../src/matcher.mjs';
+import {
+  computeCrossRepoCandidates,
+  isSubtreeEligibleDir,
+  parseEagerMcpName,
+  resolveExternalReadAnchorDir,
+} from '../src/matcher.mjs';
 
 function makeFilePre(id, name, filePath, extra = {}) {
   return {
@@ -181,6 +186,218 @@ describe('files policies: pass-through, subtree, auto_read, parent, readonly_onl
     const repoMcpRes = processHookPayload(repoMcpCfg, store);
     assert.equal(repoMcpRes.decision, 'ask');
     assert.match(repoMcpRes.reason, /🟡 首次确认/);
+  });
+
+  it('subtree policy anchors external read_file to VCS repo root (dir or worktree file) while keeping writes scoped', () => {
+    const t0 = 1_700_000_000_000;
+    const repoRoot = path.join(tmpDir, 'sample-app');
+    const alphaDir = path.join(repoRoot, 'app', 'src', 'main', 'java', 'com', 'demo', 'alpha');
+    const betaDir = path.join(repoRoot, 'app', 'src', 'main', 'java', 'com', 'demo', 'beta');
+    const assetsDir = path.join(repoRoot, 'app', 'src', 'main', 'assets', 'i18n');
+    fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+    fs.mkdirSync(alphaDir, { recursive: true });
+    fs.mkdirSync(betaDir, { recursive: true });
+    fs.mkdirSync(assetsDir, { recursive: true });
+
+    const f1 = path.join(alphaDir, 'AlphaService.kt');
+    const f2 = path.join(betaDir, 'BetaService.kt');
+    const f3 = path.join(assetsDir, 'strings.txt');
+    const fRoot = path.join(repoRoot, 'README.md');
+    for (const f of [f1, f2, f3, fRoot]) fs.writeFileSync(f, 'demo\n');
+
+    // First read in a deep leaf prompts once and anchors to repoRoot
+    const r1 = makeFilePre('anc-1', 'read_file', f1);
+    const res1 = processHookPayload(r1, store, t0);
+    assert.equal(res1.decision, 'ask');
+    assert.match(res1.reason, /按仓库根目录自动放行只读/);
+    processHookPayload(makeFilePost(r1), store, t0 + 50);
+
+    // Sibling package, distant branch, and repo root file all auto-approve immediately
+    assert.equal(processHookPayload(makeFilePre('anc-2', 'read_file', f2), store, t0 + 100).decision, 'auto_approve');
+    assert.equal(processHookPayload(makeFilePre('anc-3', 'read_file', f3), store, t0 + 150).decision, 'auto_approve');
+    assert.equal(processHookPayload(makeFilePre('anc-4', 'read_file', fRoot), store, t0 + 200).decision, 'auto_approve');
+
+    // External writes MUST NOT inherit read approval and MUST stay at direct parent dir (not anchored to repo root)
+    const w1 = makeFilePre('anc-w1', 'edit_file', f1);
+    const resW1 = processHookPayload(w1, store, t0 + 250);
+    assert.equal(resW1.decision, 'ask');
+    assert.doesNotMatch(resW1.reason, /按仓库根目录/);
+    processHookPayload(makeFilePost(w1), store, t0 + 300);
+
+    const wSibling = makeFilePre('anc-w2', 'edit_file', f2);
+    assert.equal(processHookPayload(wSibling, store, t0 + 350).decision, 'ask');
+
+    // Git worktree (.git as a file) also anchors reads cleanly
+    const wtRoot = path.join(tmpDir, 'wt-feature');
+    const wtSubA = path.join(wtRoot, 'server', 'plugins');
+    const wtSubB = path.join(wtRoot, 'test', 'plugins');
+    fs.mkdirSync(wtSubA, { recursive: true });
+    fs.mkdirSync(wtSubB, { recursive: true });
+    fs.writeFileSync(path.join(wtRoot, '.git'), 'gitdir: ../.git/worktrees/wt-feature\n');
+    const wtA = path.join(wtSubA, 'a.js');
+    const wtB = path.join(wtSubB, 'b.test.js');
+    fs.writeFileSync(wtA, '');
+    fs.writeFileSync(wtB, '');
+
+    const wtPre1 = makeFilePre('wt-1', 'read_file', wtA);
+    assert.equal(processHookPayload(wtPre1, store, t0 + 400).decision, 'ask');
+    processHookPayload(makeFilePost(wtPre1), store, t0 + 450);
+    assert.equal(processHookPayload(makeFilePre('wt-2', 'read_file', wtB), store, t0 + 500).decision, 'auto_approve');
+  });
+
+  it('anchors non-sensitive dev-tool home roots and project manifests while excluding broad roots and honoring narrow rules', () => {
+    const t0 = 1_700_000_000_000;
+
+    // 1. Non-sensitive ~/.<tool> profiles/* and settings.yaml consolidate under ~/.<tool>
+    const tool1 = makeFilePre('tl-1', 'read_file', 'C:\\Users\\alice\\.mytool\\profiles\\alpha\\package.json');
+    const toolRes1 = processHookPayload(tool1, store, t0);
+    assert.equal(toolRes1.decision, 'ask');
+    assert.match(toolRes1.reason, /按工具根目录自动放行只读/);
+    processHookPayload(makeFilePost(tool1), store, t0 + 50);
+
+    assert.equal(
+      processHookPayload(makeFilePre('tl-2', 'read_file', 'C:\\Users\\alice\\.mytool\\profiles\\beta\\package.json'), store, t0 + 100).decision,
+      'auto_approve'
+    );
+    assert.equal(
+      processHookPayload(makeFilePre('tl-3', 'read_file', 'C:\\Users\\alice\\.mytool\\profiles\\gamma\\package.json'), store, t0 + 150).decision,
+      'auto_approve'
+    );
+    assert.equal(
+      processHookPayload(makeFilePre('tl-4', 'read_file', 'C:\\Users\\alice\\.mytool\\settings.yaml'), store, t0 + 200).decision,
+      'auto_approve'
+    );
+
+    // Broad multi-app dot-dirs (~/.config, ~/.gemini) MUST NOT anchor to the broad dot-dir itself
+    assert.equal(resolveExternalReadAnchorDir('C:\\Users\\alice\\.config\\app-a\\prefs.toml').anchorKind, 'parent');
+    assert.equal(resolveExternalReadAnchorDir('C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv-1\\a.md').anchorKind, 'parent');
+
+    // 2. Project manifest root (plugin.json / package.json) anchors sibling & child-before-parent reads
+    const plugRoot = path.join(tmpDir, 'my-plugin');
+    const plugData = path.join(plugRoot, '.data');
+    const plugSrc = path.join(plugRoot, 'src');
+    fs.mkdirSync(plugData, { recursive: true });
+    fs.mkdirSync(plugSrc, { recursive: true });
+    fs.writeFileSync(path.join(plugRoot, 'plugin.json'), '{}');
+    const plugFile1 = path.join(plugData, 'audit.jsonl');
+    const plugFile2 = path.join(plugSrc, 'index.mjs');
+    fs.writeFileSync(plugFile1, '');
+    fs.writeFileSync(plugFile2, '');
+
+    const anchorInfo = resolveExternalReadAnchorDir(plugFile1);
+    assert.equal(anchorInfo.anchorKind, 'project');
+
+    const p1 = makeFilePre('plug-1', 'read_file', plugFile1);
+    const pRes1 = processHookPayload(p1, store, t0 + 250);
+    assert.equal(pRes1.decision, 'ask');
+    assert.match(pRes1.reason, /按项目根目录自动放行只读/);
+    processHookPayload(makeFilePost(p1), store, t0 + 300);
+    assert.equal(processHookPayload(makeFilePre('plug-2', 'read_file', plugFile2), store, t0 + 350).decision, 'auto_approve');
+
+    // 3. Narrow persistentAllow and narrow forceAsk rules still match raw parent dir inside an anchored repo
+    const narrowRepo = path.join(tmpDir, 'sample-proj');
+    const metaDir = path.join(narrowRepo, '.meta');
+    const lockedDir = path.join(narrowRepo, 'locked');
+    const otherDir = path.join(narrowRepo, 'src');
+    fs.mkdirSync(path.join(narrowRepo, '.git'), { recursive: true });
+    fs.mkdirSync(metaDir, { recursive: true });
+    fs.mkdirSync(lockedDir, { recursive: true });
+    fs.mkdirSync(otherDir, { recursive: true });
+    const metaFile = path.join(metaDir, 'manifest.json');
+    const lockedFile = path.join(lockedDir, 'private.txt');
+    const otherFile = path.join(otherDir, 'main.js');
+    for (const f of [metaFile, lockedFile, otherFile]) fs.writeFileSync(f, '{}');
+
+    store.updateConfig((c) => ({
+      ...c,
+      persistentAllow: ['file:read:*sample-proj/.meta'],
+      forceAsk: ['file:read:*sample-proj/locked*'],
+    }));
+
+    // Narrow persistentAllow matches .meta/manifest.json without approving other dirs in sample-proj
+    assert.equal(processHookPayload(makeFilePre('nr-1', 'read_file', metaFile), store, t0 + 400).decision, 'auto_approve');
+    assert.equal(processHookPayload(makeFilePre('nr-2', 'read_file', otherFile), store, t0 + 450).decision, 'ask');
+    // Narrow forceAsk overrides repo anchoring
+    assert.equal(processHookPayload(makeFilePre('nr-3', 'read_file', lockedFile), store, t0 + 500).decision, 'force_ask');
+
+    // 4. parent policy disables upward anchoring even inside a .git repo
+    store.updateConfig((c) => ({ ...c, filePolicy: 'parent', persistentAllow: [], forceAsk: [] }));
+    const parPre = makeFilePre('par-1', 'read_file', otherFile);
+    const parRes = processHookPayload(parPre, store, t0 + 550);
+    assert.equal(parRes.decision, 'ask');
+    assert.doesNotMatch(parRes.reason, /按仓库根目录/);
+    processHookPayload(makeFilePost(parPre), store, t0 + 600);
+    assert.equal(processHookPayload(makeFilePre('par-2', 'read_file', metaFile), store, t0 + 650).decision, 'ask');
+  });
+
+  it('auto-learns cross-repo same relative file after 2 distinct sibling repos while preserving strict boundaries', () => {
+    const t0 = 1_700_000_000_000;
+    const container = path.join(tmpDir, 'projects');
+    const otherContainer = path.join(tmpDir, 'other-root');
+
+    const makeRepo = (base, name, withGit = true) => {
+      const root = path.join(base, name);
+      const metaDir = path.join(root, '.meta');
+      const srcDir = path.join(root, 'src');
+      if (withGit) fs.mkdirSync(path.join(root, '.git'), { recursive: true });
+      fs.mkdirSync(metaDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      const manifest = path.join(metaDir, 'manifest.json');
+      const app = path.join(srcDir, 'app.js');
+      const envFile = path.join(root, '.env');
+      fs.writeFileSync(manifest, '{}');
+      fs.writeFileSync(app, 'console.log(1);');
+      fs.writeFileSync(envFile, 'SECRET=1');
+      return { root, manifest, app, envFile };
+    };
+
+    const repoA = makeRepo(container, 'proj-a', true);
+    const repoB = makeRepo(container, 'proj-b', true);
+    const repoC = makeRepo(container, 'proj-c', true);
+    const repoD = makeRepo(container, 'proj-d', false); // plain folder without .git
+    const repoOther = makeRepo(otherContainer, 'proj-x', true);
+
+    // Repo #1: prompts normally (not promoted yet)
+    const p1 = makeFilePre('cr-1', 'read_file', repoA.manifest);
+    const r1 = processHookPayload(p1, store, t0);
+    assert.equal(r1.decision, 'ask');
+    assert.doesNotMatch(r1.reason, /学习跨仓库同类只读/);
+    processHookPayload(makeFilePost(p1), store, t0 + 50);
+
+    // Repo #2: prompts with transparent promotion notice, then promotes cross-repo pattern
+    const p2 = makeFilePre('cr-2', 'read_file', repoB.manifest);
+    const r2 = processHookPayload(p2, store, t0 + 100);
+    assert.equal(r2.decision, 'ask');
+    assert.match(r2.reason, /学习跨仓库同类只读/);
+    processHookPayload(makeFilePost(p2), store, t0 + 150);
+
+    // Repo #3 (with .git) & Repo #4 (plain folder without .git): auto-approved via cross-repo learned rule!
+    const r3 = processHookPayload(makeFilePre('cr-3', 'read_file', repoC.manifest), store, t0 + 200);
+    assert.equal(r3.decision, 'auto_approve');
+    assert.match(r3.reason, /跨仓库读取同类文件/);
+    assert.match(r3.reason, /跨仓库同类/);
+
+    const r4 = processHookPayload(makeFilePre('cr-4', 'read_file', repoD.manifest), store, t0 + 250);
+    assert.equal(r4.decision, 'auto_approve');
+
+    // Boundaries MUST hold:
+    // 1. Unrelated file in repoC still asks (repoC itself was NOT broadly approved)
+    assert.equal(processHookPayload(makeFilePre('cr-5', 'read_file', repoC.app), store, t0 + 300).decision, 'ask');
+    // 2. Writing repoC/.meta/manifest.json still asks (cross-repo learning is read-only)
+    assert.equal(processHookPayload(makeFilePre('cr-6', 'edit_file', repoC.manifest), store, t0 + 350).decision, 'ask');
+    // 3. Sensitive file in repoC still hard-blocks
+    const envRes = processHookPayload(makeFilePre('cr-7', 'read_file', repoC.envFile), store, t0 + 400);
+    assert.equal(envRes.decision, 'ask');
+    assert.match(envRes.reason, /🔴 高危拦截/);
+    // 4. Different parent container does NOT inherit
+    assert.equal(processHookPayload(makeFilePre('cr-8', 'read_file', repoOther.manifest), store, t0 + 450).decision, 'ask');
+    // 5. forceAsk can explicitly override cross-repo rules
+    store.updateConfig((c) => ({ ...c, forceAsk: ['file:read-cross:*'] }));
+    assert.equal(processHookPayload(makeFilePre('cr-9', 'read_file', repoC.manifest), store, t0 + 500).decision, 'force_ask');
+
+    // 6. Drive-root and user-home containers are never eligible for cross-repo promotion
+    assert.deepEqual(computeCrossRepoCandidates('D:\\repo-a\\README.md', 'd:/repo-a', 'repo'), []);
+    assert.deepEqual(computeCrossRepoCandidates('C:\\Users\\alice\\repo-a\\README.md', 'c:/users/alice/repo-a', 'repo'), []);
   });
 });
 

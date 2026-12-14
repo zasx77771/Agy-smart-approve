@@ -29,7 +29,7 @@ node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" <subcommand>
 | 切换有效期作用域（默认 `workspace` 当前项目 120 分钟 / `session` / `global`） | `node "...\src\cli.mjs" config --scope workspace --ttl 120` |
 | 开启或关闭自动中文命令解释 | `node "...\src\cli.mjs" config --explain on` |
 | 开启或关闭工作区外文件 / MCP 工具合并 | `node "...\src\cli.mjs" config --files on --mcp on` |
-| 切换工作区外文件合并策略（`subtree` 默认目录子树 / `auto_read` 外部只读直通 / `parent` 精确父目录 / `readonly_only` 仅合并外部只读） | `node "...\src\cli.mjs" config --file-policy subtree` |
+| 切换工作区外文件合并策略（`subtree` 默认目录子树+只读项目根锚定 / `auto_read` 外部只读直通 / `parent` 精确父目录 / `readonly_only` 仅合并外部只读） | `node "...\src\cli.mjs" config --file-policy subtree` |
 | 切换 MCP 合并策略（`tiered` 默认三层分级 / `conservative` 全部首审合并 / `server` 按服务宽松合并） | `node "...\src\cli.mjs" config --mcp-policy tiered` |
 | 暂停 / 恢复插件（不卸载插件本体） | `node "...\src\cli.mjs" pause` / `resume` |
 | 清空当前已学习的审核缓存 | `node "...\src\cli.mjs" clear --all` |
