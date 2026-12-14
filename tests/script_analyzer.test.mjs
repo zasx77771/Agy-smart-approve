@@ -344,4 +344,71 @@ describe('Win10 auto mode: matcher & engine end-to-end', () => {
     assert.equal(analyzePowerShellScript(`Set-Location 'E:\\Projects\\demo'; .\\install.ps1`).readonlySafe, false);
     assert.equal(analyzePowerShellScript(`Set-Location 'E:\\Projects\\demo'; Remove-Item foo.txt`).readonlySafe, false);
   });
+
+  it('prevents high-risk gh / CLI commands from bypassing guards via PS fallback while allowing read-only gh api', () => {
+    const dangerousGh = [
+      'gh repo delete zasx77771/demo-repo --yes; Write-Output "ExitCode: $LASTEXITCODE"',
+      'gh auth refresh -h github.com -s delete_repo',
+      'gh pr create -R zasx77771/demo --base main --head feat --title "t" --body "b"',
+      '$r = "zasx77771/demo"\ngh repo delete $r --yes',
+      'gh api -X DELETE repos/zasx77771/demo',
+      'gh api repos/zasx77771/demo/issues -f title=boom',
+      'if (Test-Path "a.txt") { Remove-Item "a.txt" }',
+    ];
+    for (let i = 0; i < dangerousGh.length; i++) {
+      const res = processHookPayload({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-sec',
+        cwd: tmpDir,
+        workspacePaths: [tmpDir],
+        toolCall: { id: `sec-${i}`, name: 'run_command', args: { CommandLine: dangerousGh[i] } },
+      }, store);
+      assert.equal(res.decision, 'ask', `MUST block dangerous command: ${dangerousGh[i]}`);
+      assert.match(res.reason, /🔴 高危拦截/, `Expected high-risk guard for: ${dangerousGh[i]}`);
+    }
+
+    const safeReadonlyCases = [
+      "gh api repos/zasx77771/demo/commits --jq '.[].sha'",
+      "git worktree list",
+      "git config --list",
+      "Write-Host '=== skills ==='; if (Test-Path 'C:\\proj') { Get-ChildItem -Path 'C:\\proj' -Force }",
+      "Get-ChildItem 'E:\\proj' -Depth 2 | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }",
+      "$a = 'Hello'; Write-Output ([string]::Equals($a, 'hello', [System.StringComparison]::OrdinalIgnoreCase))",
+      "$files = @('CHANGELOG.md', 'README.md')\nforeach ($f in $files) { Write-Output ($f.Replace('/', '\\\\')) }",
+      'Write-Host "status: $(if ($true) { \'<ok>\' })"',
+      "Push-Location 'E:\\proj'; Write-Host '=== test ==='; node --test test/a.test.js",
+      'gh api repos/zasx77771/demo/check-runs | node -e "const d = JSON.parse(require(\'fs\').readFileSync(0,\'utf8\')); console.log(d.total_count)"',
+      "$cli = 'C:\\Users\\me\\.gemini\\config\\plugins\\agy-smart-approve\\src\\cli.mjs'; node $cli status; node $cli explain 'git diff'",
+      "@'\nimport json\nprint(json.dumps({'ok': True}))\n'@ | python -",
+      "node -e 'const fs = require(\"fs\"); const s = fs.readFileSync(\"a.html\", \"utf8\"); console.log(s.includes(\"eval(\"), s.includes(\"Function(\"));'",
+    ];
+    for (let i = 0; i < safeReadonlyCases.length; i++) {
+      const res = processHookPayload({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-ro',
+        cwd: tmpDir,
+        workspacePaths: [tmpDir],
+        toolCall: { id: `ro-${i}`, name: 'run_command', args: { CommandLine: safeReadonlyCases[i] } },
+      }, store);
+      assert.equal(res.decision, 'auto_approve', `Expected auto_approve for: ${safeReadonlyCases[i]} (got ${JSON.stringify(res)})`);
+    }
+
+    // Mutating piped here-string or real eval() in node -e MUST still be blocked
+    const blockedInline = [
+      "@'\nimport os\nos.remove('x.txt')\n'@ | python -",
+      "@'\nhello > world\n'@ > out.txt",
+      "node -e 'const x = `${eval(\"1+1\")}`; console.log(x);'",
+    ];
+    for (let i = 0; i < blockedInline.length; i++) {
+      const res = processHookPayload({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-sec2',
+        cwd: tmpDir,
+        workspacePaths: [tmpDir],
+        toolCall: { id: `sec2-${i}`, name: 'run_command', args: { CommandLine: blockedInline[i] } },
+      }, store);
+      assert.equal(res.decision, 'ask', `MUST block: ${blockedInline[i]}`);
+      assert.match(res.reason, /🔴 高危拦截/);
+    }
+  });
 });

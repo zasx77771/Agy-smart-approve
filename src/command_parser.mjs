@@ -63,6 +63,13 @@ export function detectUnsafeConstructs(rawCommand) {
     if (!inDouble && ch === '@' && next === '(') {
       return { unsafe: true, reason: 'subexpression_array' };
     }
+    if (!inDouble && ch === '@' && (next === "'" || next === '"')) {
+      let j = i + 2;
+      while (j < input.length && (input[j] === ' ' || input[j] === '\t')) j++;
+      if (input[j] === '\n' || (input[j] === '\r' && input[j + 1] === '\n')) {
+        return { unsafe: true, reason: 'here_string' };
+      }
+    }
 
     // POSIX process substitution <( ) or >( )
     if (!inDouble && (ch === '<' || ch === '>') && next === '(') {

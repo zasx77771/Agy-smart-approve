@@ -245,7 +245,8 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
   }
 
   if (allApproved) {
-    // Update hit counters in state
+    // Update hit counters and slide workspace TTL expiration on active use
+    const ttlMs = (config.workspaceTtlMinutes || 120) * 60 * 1000;
     store.updateState((cur) => {
       for (const m of matchedSources) {
         const srcKind = m.baseSource || m.source;
@@ -259,6 +260,7 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
           cur.workspaces[workspaceKey].approved[targetSig].hits =
             (cur.workspaces[workspaceKey].approved[targetSig].hits || 0) + 1;
           cur.workspaces[workspaceKey].approved[targetSig].lastApprovedAt = now;
+          cur.workspaces[workspaceKey].approved[targetSig].expiresAt = now + ttlMs;
           cur.workspaces[workspaceKey].updatedAt = now;
         } else if (srcKind === 'global' && cur.global?.[targetSig]) {
           cur.global[targetSig].hits = (cur.global[targetSig].hits || 0) + 1;

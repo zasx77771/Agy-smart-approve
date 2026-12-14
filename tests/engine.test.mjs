@@ -121,7 +121,7 @@ describe('engine: end-to-end PreToolUse + PostToolUse learning', () => {
     assert.equal(r2.decision, 'auto_approve');
   });
 
-  it('respects workspace scope TTL expiration', () => {
+  it('respects workspace scope sliding TTL renewal and idle expiration', () => {
     store.updateConfig((c) => {
       c.scope = 'workspace';
       c.workspaceTtlMinutes = 10;
@@ -132,7 +132,7 @@ describe('engine: end-to-end PreToolUse + PostToolUse learning', () => {
     processHookPayload(makePre('tc-1', 'git status', { conversationId: 'conv-A' }), store, t0);
     processHookPayload(makePost('tc-1', 'git status', '', { conversationId: 'conv-A' }), store, t0 + 100);
 
-    // Different conversation in SAME workspace within TTL -> auto_approve
+    // Different conversation in SAME workspace within TTL -> auto_approve (slides expiresAt to t0 + 15m)
     const rWithin = processHookPayload(
       makePre('tc-2', 'git status -s', { conversationId: 'conv-B' }),
       store,
@@ -140,11 +140,19 @@ describe('engine: end-to-end PreToolUse + PostToolUse learning', () => {
     );
     assert.equal(rWithin.decision, 'auto_approve');
 
-    // After TTL expires -> back to ask
-    const rExpired = processHookPayload(
+    // Active use at t0 + 11m stays approved (slides expiresAt to t0 + 21m)
+    const rSlid = processHookPayload(
       makePre('tc-3', 'git status -s', { conversationId: 'conv-B' }),
       store,
       t0 + 11 * 60 * 1000
+    );
+    assert.equal(rSlid.decision, 'auto_approve');
+
+    // After 10m of inactivity (t0 + 22m > t0 + 21m) -> expires back to ask
+    const rExpired = processHookPayload(
+      makePre('tc-4', 'git status -s', { conversationId: 'conv-B' }),
+      store,
+      t0 + 22 * 60 * 1000
     );
     assert.equal(rExpired.decision, 'ask');
   });

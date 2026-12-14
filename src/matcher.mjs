@@ -14,6 +14,7 @@ import {
   analyzeNodeCode,
   analyzePowerShellScript,
   analyzePythonCode,
+  extractInlineInvocation,
 } from './script_analyzer.mjs';
 
 // Executables that MUST NEVER be auto-approved by similarity in any mode
@@ -80,6 +81,18 @@ const PS_ALIAS_MAP = new Map([
   ['gcb', 'get-clipboard'],
   ['iwr', 'invoke-webrequest'],
   ['irm', 'invoke-restmethod'],
+  ['cd', 'set-location'],
+  ['sl', 'set-location'],
+  ['pushd', 'push-location'],
+  ['popd', 'pop-location'],
+  ['sleep', 'start-sleep'],
+]);
+
+const PS_READONLY_CMDLET_EXCEPTIONS = new Set([
+  'set-location',
+  'push-location',
+  'pop-location',
+  'start-sleep',
 ]);
 
 const PS_READONLY_VERBS = new Set([
@@ -159,9 +172,17 @@ const SENSITIVE_PATH_PATTERNS = [
   /\.(?:pem|key|p12|pfx|kdbx|keystore|jks)$/i,
   /(?:^|\/)ntuser\.dat$/i,
   /(?:^|\/)\.gemini\/config\/config\.json$/i,
-  /(?:^|\/)mcp_config\.json$/i,
+  /(?:^|\/)\.(?:gemini|cursor|claude|codeium)(?:\/[^/]+)*\/mcp_config\.json$/i,
   /^c:\/windows\/system32(?:\/|$)/i,
   /^\/etc\/(?:passwd|shadow|sudoers)(?:\/|$)/i,
+];
+
+// Built-in Antigravity skill & MCP schema directories (read-only documentation)
+const TRUSTED_AGY_READONLY_DOC_PATTERNS = [
+  /(?:^|\/)\.gemini\/antigravity\/builtin\/skills(?:\/|$)/i,
+  /(?:^|\/)\.gemini\/antigravity\/mcp(?:\/|$)/i,
+  /(?:^|\/)\.agents\/skills(?:\/|$)/i,
+  /(?:^|\/)\.gemini\/config\/plugins\/[^/]+\/skills(?:\/|$)/i,
 ];
 
 const SYSTEM_WRITE_BLOCKED_PATTERNS = [
@@ -185,10 +206,10 @@ const MCP_HIGH_RISK_TOOL_RE =
   /^(?:(?:bulk_|batch_|force_|hard_)?(?:delete|remove|rm|drop|destroy|purge|truncate|wipe|clear_all|reset|revoke|uninstall|send|reply_email|post_tweet|charge|pay|refund|transfer|payout|deploy|share|grant|set_permission|change_permission|exec|execute|eval|run_command|run_shell|dsh_run|kill|terminate|shutdown)(?:$|_)|.*_(?:delete|remove|drop|destroy|purge|truncate|wipe|revoke|uninstall|send|charge|pay|refund|transfer|payout|deploy|share|exec|execute|eval|kill|terminate|shutdown)$)/i;
 
 const MCP_READONLY_TOOL_RE =
-  /^(?:list|get|read|search|query|find|fetch|describe|inspect|view|show|check|status|info|count|stat|stats|ping|health|version|help|explain|preview|diff|log|logs|lookup|resolve|validate|verify|batch_search|read_slices|quick_outline|artifact_guide|dsh_status|dsh_info)(?:$|_)/i;
+  /^(?:list|get|read|search|query|find|fetch|describe|inspect|view|show|check|status|info|doctor|count|stat|stats|ping|health|version|help|explain|preview|diff|log|logs|lookup|resolve|validate|verify|batch_search|read_slices|quick_outline|artifact_guide|dsh_status|dsh_info)(?:$|_)/i;
 
 const MCP_READONLY_SUFFIX_RE =
-  /_(?:status|info|list|guide|outline|search|preview|diff|logs|resources|resource)$/i;
+  /_(?:status|info|list|guide|outline|search|preview|diff|logs|resources|resource|doctor|models|sessions|health|version|checks|stats|count)$/i;
 
 /**
  * Normalize executable token into canonical name and whether it's a path to a local script.
@@ -379,6 +400,14 @@ export function classifySegment(segment, mode = 'balanced') {
     return { safe: true, signature: `cmd:${rawName}`, tier: 'write', learnable: true };
   }
 
+  // 11.5 Shell control-flow keywords (e.g. PowerShell `if (...) { ... }`)
+  if (['if', 'elseif', 'else', 'while', 'until', 'for', 'switch', 'try', 'catch', 'finally', 'function', 'filter', 'do'].includes(rawName)) {
+    if (rawName === 'if' && analyzePowerShellScript(segment.raw).readonlySafe) {
+      return { safe: true, signature: 'cmd:ps:if-readonly', tier: 'readonly', learnable: true };
+    }
+    return { safe: false, blockedReason: `ps_control_flow:${rawName}` };
+  }
+
   // 12. Unknown / local scripts
   if (exe.isLocalPath) {
     if (mode === 'strict') {
@@ -484,7 +513,11 @@ function classifyGit(args, lowerArgs, mode) {
     'branch', 'tag', 'remote', 'version', 'help',
   ]);
 
-  const isReadonly = readonlyGitSubs.has(sub) || (sub === 'stash' && rest[0] === 'list');
+  const isReadonly =
+    readonlyGitSubs.has(sub) ||
+    (sub === 'stash' && rest[0] === 'list') ||
+    (sub === 'worktree' && rest[0] === 'list') ||
+    (sub === 'config' && rest.some(a => ['--list', '-l', '--get', '--get-all', '--get-regexp', '--show-origin'].includes(a)));
   if (!isReadonly && mode === 'strict') {
     return { safe: false, blockedReason: `strict_mode_git_${sub}` };
   }
@@ -567,7 +600,7 @@ function classifySubcommandCli(tool, args, lowerArgs, mode) {
     tofu: new Set(['apply', 'destroy', 'import', 'state', 'taint', 'untaint', 'force-unlock']),
     pulumi: new Set(['up', 'destroy', 'refresh', 'import', 'state', 'stack']),
     net: new Set(['user', 'localgroup', 'group', 'share', 'stop', 'start', 'accounts', 'use']),
-    gh: new Set(['secret', 'auth', 'ssh-key', 'gpg-key', 'api']),
+    gh: new Set(['secret', 'auth', 'ssh-key', 'gpg-key']),
     pip: new Set(['uninstall']),
     pip3: new Set(['uninstall']),
     uv: new Set(['publish', 'self']),
@@ -577,8 +610,32 @@ function classifySubcommandCli(tool, args, lowerArgs, mode) {
     return { safe: false, blockedReason: `${tool}_blocked_subcommand:${sub}` };
   }
 
+  // `gh api` is read-only GET unless mutating HTTP flags (-X POST/DELETE, -f/-F/--field/--input) are present
+  if (tool === 'gh' && sub === 'api') {
+    const restArgs = args.slice(subPos + 1);
+    const restLower = lowerArgs.slice(subPos + 1);
+    const mutatingApi = restArgs.some((rawA, idx) => {
+      const a = restLower[idx];
+      const next = restLower[idx + 1] || '';
+      if (rawA === '-f' || rawA === '-F' || a === '--field' || a === '--raw-field' || a === '--input' || a.startsWith('--field=') || a.startsWith('--raw-field=') || a.startsWith('--input=')) {
+        return true;
+      }
+      if ((rawA === '-X' || a === '--method') && !['get', 'head'].includes(next)) {
+        return true;
+      }
+      if (/^(?:-X|--method=)(?!get$|head$).+/i.test(rawA)) {
+        return true;
+      }
+      return false;
+    });
+    if (mutatingApi) {
+      return { safe: false, blockedReason: 'gh_api_mutating' };
+    }
+    return { safe: true, signature: 'cmd:gh:api:get', tier: 'readonly', learnable: true };
+  }
+
   // Two-level dangerous combos for gh / az / gcloud / aws
-  if (tool === 'gh' && ['delete', 'merge', 'create', 'close', 'edit', 'archive'].includes(sub2)) {
+  if (tool === 'gh' && ['delete', 'merge', 'create', 'close', 'edit', 'archive', 'reopen', 'unarchive', 'rename', 'fork', 'sync', 'cancel', 'rerun', 'disable', 'enable', 'set', 'remove', 'install', 'upgrade', 'uninstall', 'upload', 'clobber'].includes(sub2)) {
     return { safe: false, blockedReason: `gh_blocked_action:${sub}_${sub2}` };
   }
   if (['az', 'gcloud', 'aws'].includes(tool) && /(?:delete|remove|destroy|create|update|put|set|apply|terminate|stop|start|deploy|revoke)/i.test(`${sub} ${sub2}`)) {
@@ -680,6 +737,10 @@ function classifyPowerShellCmdlet(cmdlet, verb, args, mode) {
     }
   }
 
+  if (PS_READONLY_CMDLET_EXCEPTIONS.has(cmdlet)) {
+    return { safe: true, signature: `cmd:ps:${cmdlet}`, tier: 'readonly', learnable: true };
+  }
+
   if (PS_READONLY_VERBS.has(verb)) {
     // Out-File writes to disk; treat as write tier
     if (cmdlet === 'out-file') {
@@ -774,6 +835,14 @@ function isSystemProtectedWritePath(normPath) {
   return false;
 }
 
+function isTrustedAntigravityReadonlyDocPath(normPath) {
+  if (!normPath) return false;
+  for (const re of TRUSTED_AGY_READONLY_DOC_PATTERNS) {
+    if (re.test(normPath)) return true;
+  }
+  return false;
+}
+
 /**
  * Parse eager MCP tool names (`mcp_<server>_<tool>`), accurately handling
  * server names containing underscores (e.g. `mcp_agy-fast_fast_batch_search`).
@@ -861,64 +930,6 @@ function collectMcpTargetPaths(tool, toolArgs, baseCwd) {
   if (typeof toolArgs.Path === 'string') resolveOne(toolArgs.Path);
 
   return rawPaths;
-}
-
-/**
- * Extract quoted inline code argument after a flag (e.g. `python -u -c "..."`, `node -e "..."`, `powershell -NoProfile -Command "..."`).
- * Rejects trailing chained commands (`;`, `&&`, `||`, `|`) unless only harmless redirects follow.
- */
-function extractInlineInvocation(commandLine, kind) {
-  const s = String(commandLine || '').trim();
-  let prefixRe;
-  if (kind === 'python') {
-    prefixRe = /^(?:python3?|py)(?:\.exe)?(?:\s+(?:-[uBEIOsS]|-W\s+\S+))*\s+-c\s+/i;
-  } else if (kind === 'node') {
-    prefixRe = /^(?:node|nodejs)(?:\.exe)?(?:\s+--?[A-Za-z0-9-]+)*\s+(?:-e|--eval|-p|--print)\s+/i;
-  } else if (kind === 'powershell') {
-    // Hard-reject encoded commands
-    if (/(?:^|\s)-(?:e|ec|enc|encodedcommand)\b/i.test(s)) return null;
-    prefixRe = /^(?:powershell|pwsh)(?:\.exe)?(?:\s+(?:-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy\s+\S+|-WindowStyle\s+\S+))*\s+(?:-Command|-c)\s+/i;
-  } else {
-    return null;
-  }
-
-  const m = s.match(prefixRe);
-  if (!m) return null;
-
-  const rest = s.slice(m[0].length);
-  const quote = rest[0];
-  if (quote !== '"' && quote !== "'") return null;
-
-  let code = '';
-  let closedAt = -1;
-  for (let i = 1; i < rest.length; i++) {
-    const ch = rest[i];
-    const next = rest[i + 1] || '';
-    if (quote === '"' && (ch === '`' || ch === '\\') && (next === '"' || next === '\\' || next === '`' || next === '$')) {
-      code += next;
-      i++;
-      continue;
-    }
-    if (quote === "'" && ch === "'" && next === "'") {
-      code += "'";
-      i++;
-      continue;
-    }
-    if (ch === quote) {
-      closedAt = i;
-      break;
-    }
-    code += ch;
-  }
-
-  if (closedAt === -1) return null;
-  const trailing = rest.slice(closedAt + 1).trim();
-  // Allow empty trailing or harmless stderr/null redirects only
-  if (trailing && !/^(?:[12*]?>&\s*[12]|[12*]?>\s*(?:\$null|\/dev\/null|nul))(?:\s+(?:[12*]?>&\s*[12]|[12*]?>\s*(?:\$null|\/dev\/null|nul)))*$/i.test(trailing)) {
-    return null;
-  }
-
-  return code;
 }
 
 /**
@@ -1084,11 +1095,16 @@ export function analyzeToolCall(toolCall, config, context = {}) {
     const segmentDetails = [];
     let allReadonly = true;
 
+    // Reasons where `tryAutoReadonlyFallback` is allowed to deeply verify read-only PowerShell/inline constructs.
+    // All explicit CLI/destructive blocks (e.g. `gh_blocked_action:*`, `git_blocked_subcommand:*`, `blocked_command:rm`) MUST NOT fall back!
+    const FALLBACK_ELIGIBLE_BLOCK_RE =
+      /^(?:blocked_command:(?:foreach-object|%|foreach)|ps_scriptblock:|ps_control_flow:|nested_shell:(?:powershell|pwsh)$|(?:python3?|py|node|nodejs)_inline_eval:)/i;
+
     for (const seg of parsed.segments) {
       const res = classifySegment(seg, classifyMode);
       segmentDetails.push({ raw: seg.raw, ...res });
       if (!res.safe) {
-        if (mode === 'auto') {
+        if (mode === 'auto' && FALLBACK_ELIGIBLE_BLOCK_RE.test(String(res.blockedReason || ''))) {
           return tryAutoReadonlyFallback(commandLine, preview);
         }
         return {
@@ -1262,7 +1278,10 @@ export function analyzeToolCall(toolCall, config, context = {}) {
     return {
       toolCategory: 'files',
       safe: true,
-      autoApproveImmediate: mode === 'auto' && filePolicy === 'auto_read' && isRead,
+      autoApproveImmediate:
+        mode === 'auto' &&
+        isRead &&
+        (filePolicy === 'auto_read' || isTrustedAntigravityReadonlyDocPath(norm)),
       allowSubtree: useSubtree,
       tier: isRead ? 'readonly' : 'write',
       blockedReason: null,

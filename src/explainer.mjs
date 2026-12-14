@@ -36,6 +36,10 @@ const BLOCK_REASON_LABELS = [
   [/^git_dangerous_flag$/i, '含可执行外部程序的 Git 参数 (-c / --exec-path)'],
   [/^(?:npm|pnpm|yarn|bun)_blocked_subcommand:publish$/i, '发布软件包到远程 Registry'],
   [/^(?:npm|pnpm|yarn|bun)_dangerous_script:(.+)$/i, (_, s) => `执行高风险脚本 (${s})`],
+  [/^gh_blocked_subcommand:(.+)$/i, (_, sub) => `高风险 GitHub CLI 操作 (gh ${sub})`],
+  [/^gh_blocked_action:(.+)$/i, (_, act) => `高风险 GitHub CLI 写入/删除操作 (gh ${act.replace(/_/g, ' ')})`],
+  [/^gh_api_mutating$/i, '发送写入类 GitHub API 请求 (gh api 非只读方法或含请求体)'],
+  [/^ps_control_flow:(.+)$/i, (_, kw) => `PowerShell 控制流语句含非只读操作 (${kw})`],
   [/^ps_dotnet_non_readonly:(.+)$/i, (_, m) => `调用非只读 .NET 方法 (${m}，可能改动环境或文件)`],
   [/^ps_mutating_cmdlet:(.+)$/i, (_, c) => `调用变更/写入类 PowerShell 命令 (${c})`],
   [/^ps_mutating_method:(.+)$/i, (_, m) => `调用写入/删除类对象方法 (.${m})`],
@@ -80,6 +84,7 @@ const BLOCK_REASON_LABELS = [
   [/^nested_shell:(.+)$/i, (_, sh) => `嵌套子壳执行 (${sh})`],
   [/^command_substitution$/i, '包含命令替换 $(...)'],
   [/^subexpression_array$/i, '包含子表达式数组 @(...)'],
+  [/^here_string$/i, "包含多行字符串块 (@'...'@ / @\"...\"@)"],
   [/^process_substitution$/i, '包含进程替换 <(...) / >(...)'],
   [/^backtick_substitution$/i, '包含反引号命令替换'],
   [/^dotnet_static_call$/i, '包含 .NET 静态方法调用'],
@@ -109,6 +114,7 @@ const GIT_SUB_ZH = {
   'ls-files': '列出跟踪文件',
   grep: '搜索仓库内容',
   blame: '查看逐行修改记录',
+  worktree: '查看/管理工作树',
 };
 
 const PS_CMDLET_ZH = {
@@ -129,6 +135,7 @@ const PS_CMDLET_ZH = {
   'copy-item': '复制文件或目录',
   'move-item': '移动文件或目录',
   'rename-item': '重命名文件或目录',
+  'if-readonly': '只读条件判断 (if)',
 };
 
 /**

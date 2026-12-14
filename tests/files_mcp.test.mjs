@@ -159,6 +159,29 @@ describe('files policies: pass-through, subtree, auto_read, parent, readonly_onl
     assert.equal(audits.length, 4);
     assert.ok(audits.every((a) => a.event === 'blocked_guard' && !/[🔴🟡🟢🔒]/.test(a.explanation)));
   });
+
+  it('auto-approves built-in Antigravity skills/MCP schema reads while keeping config & writes protected', () => {
+    const trustedReads = [
+      makeFilePre('td-1', 'read_file', 'C:\\Users\\alice\\.gemini\\antigravity\\builtin\\skills\\agy-customizations\\SKILL.md'),
+      makeFilePre('td-2', 'read_file', 'C:\\Users\\alice\\.gemini\\antigravity\\mcp\\bridge-protocol_bridge-protocol\\bridge_run.json'),
+      makeFilePre('td-3', 'read_file', 'C:\\Users\\alice\\.agents\\skills\\dsh-plugin-suite\\SKILL.md'),
+      makeFilePre('td-4', 'read_file', 'C:\\Users\\alice\\.gemini\\config\\plugins\\bridge-protocol\\skills\\bridge-protocol\\SKILL.md'),
+    ];
+    for (const p of trustedReads) {
+      assert.equal(processHookPayload(p, store).decision, 'auto_approve', `expected auto_approve for ${p.toolCall.args.Path}`);
+    }
+
+    // Real agent mcp_config.json stays sensitive-blocked, whereas a repo's template mcp_config.json is normal external read
+    const agentMcpCfg = makeFilePre('td-5', 'read_file', 'C:\\Users\\alice\\.gemini\\config\\mcp_config.json');
+    const agentMcpRes = processHookPayload(agentMcpCfg, store);
+    assert.equal(agentMcpRes.decision, 'ask');
+    assert.match(agentMcpRes.reason, /🔴 高危拦截/);
+
+    const repoMcpCfg = makeFilePre('td-6', 'read_file', 'D:\\other-repo\\antigravity-plugin\\mcp_config.json');
+    const repoMcpRes = processHookPayload(repoMcpCfg, store);
+    assert.equal(repoMcpRes.decision, 'ask');
+    assert.match(repoMcpRes.reason, /🟡 首次确认/);
+  });
 });
 
 describe('MCP policies: compound parser, 3-tier classification, deep run_checks & apply_edits inspection', () => {
@@ -201,7 +224,10 @@ describe('MCP policies: compound parser, 3-tier classification, deep run_checks 
     const ro2 = makeMcpPre('m-2', 'call_mcp_tool', { ServerName: 'github', ToolName: 'list_shared_drives', Arguments: {} });
     const ro3 = makeMcpPre('m-3', 'call_mcp_tool', { ServerName: 'vercel', ToolName: 'get_deploy_status', Arguments: {} });
     const ro4 = makeMcpPre('m-4', 'list_resources', { ServerName: 'notion' });
-    for (const p of [ro1, ro2, ro3, ro4]) {
+    const ro5 = makeMcpPre('m-5', 'call_mcp_tool', { ServerName: 'bridge-protocol_bridge-protocol', ToolName: 'bridge_doctor', Arguments: {} });
+    const ro6 = makeMcpPre('m-6', 'call_mcp_tool', { ServerName: 'bridge-protocol_bridge-protocol', ToolName: 'bridge_models', Arguments: {} });
+    const ro7 = makeMcpPre('m-7', 'call_mcp_tool', { ServerName: 'bridge-protocol_bridge-protocol', ToolName: 'bridge_sessions', Arguments: {} });
+    for (const p of [ro1, ro2, ro3, ro4, ro5, ro6, ro7]) {
       const r = processHookPayload(p, store, t0);
       assert.equal(r.decision, 'auto_approve', `expected auto_approve for ${p.toolCall.name}`);
     }
