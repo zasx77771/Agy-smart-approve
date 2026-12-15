@@ -34,7 +34,9 @@ node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" <subcommand>
 | 暂停 / 恢复插件（不卸载插件本体） | `node "...\src\cli.mjs" pause` / `resume` |
 | 清空当前已学习的审核缓存 | `node "...\src\cli.mjs" clear --all` |
 | 查看最近的自动放行与学习审计日志 | `node "...\src\cli.mjs" audit --limit 20` |
-| 演练命令 / 外部文件 / MCP 工具的分组与决策结果 | `node "...\src\cli.mjs" explain "git diff src/a.ts"` / `explain --file "D:\docs\a.md" --action read` / `explain --mcp "github/list_issues"` |
+| 开启/配置灰色命令 AI 语义审查（Ollama / OpenAI 兼容） | `node "...\src\cli.mjs" config --ai-review on --ai-provider ollama --ai-model qwen2.5-coder:3b` |
+| 开启工作区无感 Git 快照 / 查看快照 / 回滚 | `node "...\src\cli.mjs" config --snapshot on` / `snapshots` / `rollback latest --dry-run` |
+| 演练命令 / 外部文件 / MCP 工具的分组与决策结果（可加 `--ai` 实测语义审查） | `node "...\src\cli.mjs" explain "git diff src/a.ts"` / `explain "cargo build" --ai` / `explain --file "D:\docs\a.md" --action read` / `explain --mcp "github/list_issues"` |
 
 ## 使用建议与排障提示
 

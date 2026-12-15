@@ -29,6 +29,21 @@ export const DEFAULT_CONFIG = Object.freeze({
   persistentAllow: [],
   forceAsk: [],
   neverAutoApprove: [],
+  semanticReview: {
+    enabled: false,
+    provider: 'ollama', // 'ollama' | 'openai'
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'qwen2.5-coder:3b',
+    apiKey: '',
+    timeoutMs: 3000,
+    keepAlive: '30m',
+    allowWriteAutoApprove: false,
+  },
+  snapshot: {
+    enabled: false,
+    maxSnapshots: 30,
+    onlyOnAutoApprove: false,
+  },
 });
 
 const PENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -102,6 +117,15 @@ function writeJsonAtomic(filePath, data) {
 function mergeConfig(raw) {
   const obj = raw && typeof raw === 'object' ? raw : {};
   const tools = obj.tools && typeof obj.tools === 'object' ? obj.tools : {};
+  const sem = obj.semanticReview && typeof obj.semanticReview === 'object' ? obj.semanticReview : {};
+  const snap = obj.snapshot && typeof obj.snapshot === 'object' ? obj.snapshot : {};
+  const semProvider = sem.provider === 'openai' ? 'openai' : 'ollama';
+  const defaultBaseUrl = semProvider === 'openai'
+    ? 'https://api.openai.com/v1'
+    : DEFAULT_CONFIG.semanticReview.baseUrl;
+  const defaultModel = semProvider === 'openai'
+    ? 'gpt-4o-mini'
+    : DEFAULT_CONFIG.semanticReview.model;
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_CONFIG.enabled,
     mode: ['auto', 'strict', 'balanced', 'relaxed'].includes(obj.mode) ? obj.mode : DEFAULT_CONFIG.mode,
@@ -133,6 +157,35 @@ function mergeConfig(raw) {
     persistentAllow: Array.isArray(obj.persistentAllow) ? obj.persistentAllow.filter(Boolean).map(String) : [],
     forceAsk: Array.isArray(obj.forceAsk) ? obj.forceAsk.filter(Boolean).map(String) : [],
     neverAutoApprove: Array.isArray(obj.neverAutoApprove) ? obj.neverAutoApprove.filter(Boolean).map(String) : [],
+    semanticReview: {
+      enabled: typeof sem.enabled === 'boolean' ? sem.enabled : DEFAULT_CONFIG.semanticReview.enabled,
+      provider: semProvider,
+      baseUrl: typeof sem.baseUrl === 'string' && sem.baseUrl.trim() ? sem.baseUrl.trim() : defaultBaseUrl,
+      model: typeof sem.model === 'string' && sem.model.trim() ? sem.model.trim() : defaultModel,
+      apiKey: typeof sem.apiKey === 'string' ? sem.apiKey.trim() : '',
+      timeoutMs:
+        Number.isFinite(Number(sem.timeoutMs)) && Number(sem.timeoutMs) >= 500
+          ? Math.min(6000, Math.floor(Number(sem.timeoutMs)))
+          : DEFAULT_CONFIG.semanticReview.timeoutMs,
+      keepAlive: typeof sem.keepAlive === 'string' && sem.keepAlive.trim()
+        ? sem.keepAlive.trim()
+        : DEFAULT_CONFIG.semanticReview.keepAlive,
+      allowWriteAutoApprove:
+        typeof sem.allowWriteAutoApprove === 'boolean'
+          ? sem.allowWriteAutoApprove
+          : DEFAULT_CONFIG.semanticReview.allowWriteAutoApprove,
+    },
+    snapshot: {
+      enabled: typeof snap.enabled === 'boolean' ? snap.enabled : DEFAULT_CONFIG.snapshot.enabled,
+      maxSnapshots:
+        Number.isFinite(Number(snap.maxSnapshots)) && Number(snap.maxSnapshots) >= 5
+          ? Math.min(200, Math.floor(Number(snap.maxSnapshots)))
+          : DEFAULT_CONFIG.snapshot.maxSnapshots,
+      onlyOnAutoApprove:
+        typeof snap.onlyOnAutoApprove === 'boolean'
+          ? snap.onlyOnAutoApprove
+          : DEFAULT_CONFIG.snapshot.onlyOnAutoApprove,
+    },
   };
 }
 

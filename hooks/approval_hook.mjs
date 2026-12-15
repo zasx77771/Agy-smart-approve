@@ -5,7 +5,7 @@
  */
 
 import { createStore } from '../src/state_store.mjs';
-import { processHookPayload } from '../src/engine.mjs';
+import { processHookPayloadAsync } from '../src/engine.mjs';
 
 async function readStdin() {
   const chunks = [];
@@ -31,7 +31,7 @@ async function main() {
   }
 
   const store = createStore();
-  const result = processHookPayload(payload, store);
+  const result = await processHookPayloadAsync(payload, store);
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 

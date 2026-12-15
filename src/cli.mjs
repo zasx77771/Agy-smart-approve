@@ -5,8 +5,9 @@
  */
 
 import { createStore } from './state_store.mjs';
-import { explainCommand, explainToolCall } from './engine.mjs';
+import { explainCommand, explainCommandAsync, explainToolCall } from './engine.mjs';
 import { analyzeToolCall } from './matcher.mjs';
+import { listSnapshots, rollbackToSnapshot } from './git_snapshot.mjs';
 
 function parseFlags(argv) {
   const positional = [];
@@ -75,17 +76,19 @@ Usage:
   node src/cli.mjs unforce-ask <signature-or-command>
   node src/cli.mjs never <pattern>
   node src/cli.mjs unnever <pattern>
-  node src/cli.mjs config [--mode auto|strict|balanced|relaxed] [--scope workspace|session|global] [--ttl <min>] [--file-policy subtree|auto_read|parent|readonly_only] [--mcp-policy tiered|conservative|server] [--files on|off] [--mcp on|off] [--cmd on|off] [--learn on|off] [--explain on|off]
+  node src/cli.mjs config [--mode auto|strict|balanced|relaxed] [--scope workspace|session|global] [--ttl <min>] [--file-policy subtree|auto_read|parent|readonly_only] [--mcp-policy tiered|conservative|server] [--files on|off] [--mcp on|off] [--cmd on|off] [--learn on|off] [--explain on|off] [--ai-review on|off] [--ai-provider ollama|openai] [--ai-url <url>] [--ai-model <model>] [--ai-key <key>] [--ai-timeout <ms>] [--ai-allow-write on|off] [--snapshot on|off] [--snapshot-only-auto on|off]
   node src/cli.mjs pause | resume
   node src/cli.mjs clear [--session <id> | --workspace | --global | --all]
   node src/cli.mjs audit [--limit 20] [--json]
-  node src/cli.mjs explain "<command>" [--session <id>] [--workspace <path>] [--json]
+  node src/cli.mjs snapshots [--limit 15] [--workspace <path>] [--json]
+  node src/cli.mjs rollback [latest|<snapshot-id>] [--dry-run] [--force] [--workspace <path>] [--json]
+  node src/cli.mjs explain "<command>" [--ai] [--session <id>] [--workspace <path>] [--json]
   node src/cli.mjs explain --file "<path>" [--action read|write|edit] [--session <id>] [--workspace <path>] [--json]
   node src/cli.mjs explain --mcp "<server>/<tool>" [--session <id>] [--workspace <path>] [--json]
 `);
 }
 
-function main() {
+async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2));
   const cmd = (positional[0] || 'status').toLowerCase();
   const store = createStore();
@@ -121,6 +124,12 @@ function main() {
       filePolicy: config.filePolicy,
       mcpPolicy: config.mcpPolicy,
       tools: config.tools,
+      semanticReview: {
+        ...config.semanticReview,
+        apiKey: config.semanticReview?.apiKey ? '***' : '',
+      },
+      snapshot: config.snapshot,
+      snapshotCount: listSnapshots(store, { limit: 200 }).length,
       persistentAllowCount: config.persistentAllow.length,
       forceAskCount: config.forceAsk.length,
       neverAutoApproveCount: config.neverAutoApprove.length,
@@ -146,6 +155,12 @@ function main() {
     console.log(`  File Policy : ${config.filePolicy} (files=${config.tools.files ? 'on' : 'off'})`);
     console.log(`  MCP Policy  : ${config.mcpPolicy} (mcp=${config.tools.mcp ? 'on' : 'off'})`);
     console.log(`  Tools       : run_command=${config.tools.run_command ? 'on' : 'off'}, files=${config.tools.files ? 'on' : 'off'}, mcp=${config.tools.mcp ? 'on' : 'off'}`);
+    console.log(
+      `  AI Review   : ${config.semanticReview.enabled ? 'on' : 'off'} (${config.semanticReview.provider} / ${config.semanticReview.model}, timeout=${config.semanticReview.timeoutMs}ms, allowWrite=${config.semanticReview.allowWriteAutoApprove ? 'on' : 'off'})`
+    );
+    console.log(
+      `  Git Snapshot: ${config.snapshot.enabled ? 'on' : 'off'} (saved=${summary.snapshotCount}, max=${config.snapshot.maxSnapshots}, onlyOnAuto=${config.snapshot.onlyOnAutoApprove ? 'on' : 'off'})`
+    );
     console.log(`  Rules       : persistentAllow=${config.persistentAllow.length}, forceAsk=${config.forceAsk.length}, neverAutoApprove=${config.neverAutoApprove.length}`);
     console.log(`  Learned     : sessions=${learnedSessionSigs} (across ${sessionCount} conv), workspaces=${learnedWsSigs}, global=${learnedGlobalSigs}`);
     return;
@@ -275,9 +290,55 @@ function main() {
         const b = parseBoolFlag(flags.explain);
         if (b !== null) c.explainOnPrompt = b;
       }
+      if (flags['ai-review'] !== undefined) {
+        const b = parseBoolFlag(flags['ai-review']);
+        if (b !== null) c.semanticReview.enabled = b;
+      }
+      if (flags['ai-provider'] && ['ollama', 'openai'].includes(String(flags['ai-provider']).toLowerCase())) {
+        const prov = String(flags['ai-provider']).toLowerCase();
+        c.semanticReview.provider = prov;
+        if (!flags['ai-url']) {
+          c.semanticReview.baseUrl = prov === 'openai' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:11434';
+        }
+        if (!flags['ai-model']) {
+          c.semanticReview.model = prov === 'openai' ? 'gpt-4o-mini' : 'qwen2.5-coder:3b';
+        }
+      }
+      if (typeof flags['ai-url'] === 'string' && flags['ai-url'].trim()) {
+        c.semanticReview.baseUrl = flags['ai-url'].trim();
+      }
+      if (typeof flags['ai-model'] === 'string' && flags['ai-model'].trim()) {
+        c.semanticReview.model = flags['ai-model'].trim();
+      }
+      if (typeof flags['ai-key'] === 'string') {
+        c.semanticReview.apiKey = flags['ai-key'].trim();
+      }
+      if (flags['ai-timeout'] !== undefined) {
+        const ms = Number(flags['ai-timeout']);
+        if (Number.isFinite(ms) && ms >= 500) c.semanticReview.timeoutMs = Math.min(6000, Math.floor(ms));
+      }
+      if (flags['ai-allow-write'] !== undefined) {
+        const b = parseBoolFlag(flags['ai-allow-write']);
+        if (b !== null) c.semanticReview.allowWriteAutoApprove = b;
+      }
+      if (flags.snapshot !== undefined) {
+        const b = parseBoolFlag(flags.snapshot);
+        if (b !== null) c.snapshot.enabled = b;
+      }
+      if (flags['snapshot-only-auto'] !== undefined) {
+        const b = parseBoolFlag(flags['snapshot-only-auto']);
+        if (b !== null) c.snapshot.onlyOnAutoApprove = b;
+      }
       return c;
     });
-    console.log(JSON.stringify(updated, null, 2));
+    const sanitized = {
+      ...updated,
+      semanticReview: {
+        ...updated.semanticReview,
+        apiKey: updated.semanticReview?.apiKey ? '***' : '',
+      },
+    };
+    console.log(JSON.stringify(sanitized, null, 2));
     return;
   }
 
@@ -326,6 +387,45 @@ function main() {
     return;
   }
 
+  if (cmd === 'snapshots') {
+    const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 15;
+    const repoRoot = typeof flags.workspace === 'string' ? flags.workspace : '';
+    const rows = listSnapshots(store, { repoRoot, limit });
+    if (asJson) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    if (rows.length === 0) {
+      console.log('No workspace snapshots recorded yet. Enable with: config --snapshot on');
+      return;
+    }
+    for (const s of rows) {
+      const stateTag = s.dirty ? `dirty:${String(s.stashSha || '').slice(0, 8)}` : `clean:${String(s.headSha || '').slice(0, 8)}`;
+      console.log(`[${s.isoTime || fmtTime(s.ts)}] ${s.id} | ${stateTag} | ${s.repoRoot} | ${s.command || ''}`);
+    }
+    return;
+  }
+
+  if (cmd === 'rollback') {
+    const targetId = positional[1] || 'latest';
+    const res = rollbackToSnapshot(targetId, store, {
+      dryRun: Boolean(flags['dry-run']),
+      force: Boolean(flags.force),
+      workspaceDir: typeof flags.workspace === 'string' ? flags.workspace : process.cwd(),
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(res.message);
+      if (res.plannedSteps?.length) {
+        console.log('Planned git steps:');
+        for (const step of res.plannedSteps) console.log(`  $ ${step}`);
+      }
+    }
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
   if (cmd === 'explain') {
     const ctx = {
       conversationId: typeof flags.session === 'string' ? flags.session : '',
@@ -363,7 +463,9 @@ function main() {
       }
       targetDisplay = commandLine;
       label = 'Command   ';
-      res = explainCommand(commandLine, store, ctx);
+      res = flags.ai
+        ? await explainCommandAsync(commandLine, store, { ...ctx, runSemantic: true })
+        : explainCommand(commandLine, store, ctx);
     }
 
     if (asJson) {
@@ -375,6 +477,16 @@ function main() {
     console.log(`Safe      : ${res.safe}${res.passThrough ? ' (in-workspace pass-through)' : ''}${res.blockedReason ? ` (${res.blockedReason})` : ''}`);
     console.log(`Explain   : ${res.explanation}`);
     console.log(`Decision  : ${res.predictedDecision}`);
+    if (res.semanticReview) {
+      const sr = res.semanticReview;
+      if (sr.ok) {
+        console.log(
+          `AI Review : approve=${sr.approve}, risk=${sr.verdict?.risk}, conf=${sr.verdict?.confidence}, readonly=${sr.verdict?.readonly}, reversible=${sr.verdict?.reversible} (${sr.provider}/${sr.model}, ${sr.latencyMs}ms)`
+        );
+      } else {
+        console.log(`AI Review : fallback (${sr.error}, ${sr.latencyMs || 0}ms)`);
+      }
+    }
     if (res.signatures.length > 0) {
       console.log('Signatures:');
       for (const s of res.signatures) {
@@ -389,4 +501,7 @@ function main() {
   process.exit(1);
 }
 
-main();
+main().catch((err) => {
+  console.error(err?.message || err);
+  process.exit(1);
+});

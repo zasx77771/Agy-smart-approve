@@ -17,7 +17,7 @@ cd Agy-smart-approve
 运行单元测试：
 
 ```powershell
-node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.test.mjs tests/script_analyzer.test.mjs tests/files_mcp.test.mjs
+node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.test.mjs tests/script_analyzer.test.mjs tests/files_mcp.test.mjs tests/semantic_snapshot.test.mjs
 ```
 
 ## 工作原理
@@ -76,6 +76,18 @@ node --test tests/command_parser.test.mjs tests/matcher.test.mjs tests/engine.te
 
 - **深度穿透校验**：调用 `agy-fast` 的 `run_checks` 时自动拆解并逐条校验内部 `commands`（全只读/测试直通，含高危命令直接拦截）；调用 `apply_edits` / `batch_search` / `read_slices` / `quick_outline` 时自动检测敏感路径及 `verify` 命令安全性。
 
+## 可选进阶增强（默认关闭，零第三方依赖）
+
+### 1. 灰色命令语义审查（`--ai-review on`）
+- 仅在「静态快路径（已学习/只读直通）」和「高危硬拦截（删除/提权/强推/敏感路径/网络外发/`forceAsk`）」之外的**灰色命令**上触发，快路径 0 网络开销；
+- 使用 Node 18+ 原生 `fetch`，同时支持 **本地 Ollama**（默认 `http://127.0.0.1:11434`，推荐 `qwen2.5-coder:3b` / `7b`，自带 `keep_alive` 保活）与 **任意 OpenAI 兼容极速 API**；
+- 严格 `AbortController` 限时（默认 `3000ms`），超时/报错/低置信度一律 **fail-safe 回退正常弹窗**，并将模型给出的中文风险提示附带到审批卡片上；
+- 默认仅允许对确认纯只读的灰色命令放行；开启 `--ai-allow-write on` 后，还可对确认安全可逆且限定在工作区内的写/构建命令自动放行。
+
+### 2. 工作区无感 Git 快照与一键回滚（`--snapshot on`）
+- 执行工作区内写/构建类终端命令前，后台自动运行 `git stash create` 生成游离 commit 快照并记录到 `.data/snapshots.json`，**不改动当前工作区、不污染 `git stash list`**；
+- 支持 `snapshots` 查看历史快照，以及 `rollback [latest|<id>] [--dry-run] [--force]` 一键还原（回滚前会自动再留存一份备份快照）。
+
 ## 常用 CLI 管理命令
 
 ```powershell
@@ -103,4 +115,15 @@ node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" audit --limit 
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" clear --all
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" pause
 node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" resume
+
+# 开启灰色命令语义审查（本地 Ollama 或 OpenAI 兼容 API）与实时演练
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --ai-review on --ai-provider ollama --ai-model qwen2.5-coder:3b
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --ai-review on --ai-provider openai --ai-url https://api.deepseek.com/v1 --ai-model deepseek-chat --ai-key "<KEY>"
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" explain "cargo build" --ai
+
+# 开启工作区无感 Git 快照 / 查看快照 / 预演与一键回滚
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" config --snapshot on
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" snapshots --limit 10
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" rollback latest --dry-run
+node "$HOME\.gemini\config\plugins\agy-smart-approve\src\cli.mjs" rollback latest
 ```

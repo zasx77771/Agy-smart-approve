@@ -15,13 +15,54 @@ import {
   describeBlockedReasonZh,
   describeSignaturesZh,
 } from './explainer.mjs';
+import {
+  isGreyZoneEligible,
+  reviewCommandSemantics,
+} from './semantic_reviewer.mjs';
+import { createWorkspaceSnapshot } from './git_snapshot.mjs';
 
 const REJECTION_ERROR_RE = /\b(?:denied|rejected|cancel(?:ed|led)|not\s+approved|permission\s+denied|user\s+declined|aborted\s+by\s+user|approval\s+required)\b/i;
 
-function resolveWorkspaceKey(payload) {
+function resolveWorkspaceDir(payload) {
   const wsPaths = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
-  const base = wsPaths[0] || payload?.cwd || '';
+  return String(wsPaths[0] || payload?.cwd || '').trim();
+}
+
+function resolveWorkspaceKey(payload) {
+  const base = resolveWorkspaceDir(payload);
   return base ? normalizePathKey(base) : '';
+}
+
+function maybeTakeWriteSnapshot({
+  config,
+  analysis,
+  workspaceDir,
+  commandLine,
+  toolCallId,
+  conversationId,
+  decision,
+  forceWrite = false,
+  store,
+  now,
+}) {
+  if (!config?.snapshot?.enabled) return null;
+  if (!workspaceDir) return null;
+  if (analysis?.toolCategory !== 'run_command') return null;
+  const isWrite = forceWrite || analysis.tier === 'write';
+  if (!isWrite) return null;
+  if (config.snapshot.onlyOnAutoApprove && decision !== 'auto_approve') return null;
+  return createWorkspaceSnapshot(
+    workspaceDir,
+    {
+      command: commandLine || analysis.preview || '',
+      toolCallId,
+      conversationId,
+      decision,
+      maxSnapshots: config.snapshot.maxSnapshots,
+    },
+    store,
+    now
+  );
 }
 
 function isToolCategoryEnabled(toolCategory, config) {
@@ -154,33 +195,122 @@ function findPendingCrossRepoPromotion(candidates, { config, state, conversation
   return null;
 }
 
-/**
- * Evaluate a PreToolUse payload and return the official hook JSON response.
- */
-export function handlePreToolUse(payload, store, now = Date.now()) {
+function finalizeBlockedGuard({ analysis, config, store, toolName, conversationId, workspaceKey, aiNote = '', semanticMeta = null }) {
+  const reasonZh = buildDecisionReasonZh('blocked_guard', {
+    blockedReason: analysis.blockedReason,
+    aiNote,
+  });
+  const auditExplanation = buildDecisionReasonZh(
+    'blocked_guard',
+    { blockedReason: analysis.blockedReason, aiNote },
+    { withBadge: false }
+  );
+  store.appendAudit({
+    event: 'blocked_guard',
+    tool: toolName,
+    reason: analysis.blockedReason,
+    explanation: auditExplanation,
+    ...(semanticMeta ? { semantic: semanticMeta } : {}),
+    conversationId,
+    workspaceKey: workspaceKey || null,
+    preview: analysis.preview,
+  });
+  return config.explainOnPrompt
+    ? { decision: 'ask', reason: reasonZh }
+    : { decision: 'allow' };
+}
+
+function finalizeFirstConfirm({
+  analysis,
+  config,
+  state,
+  store,
+  toolName,
+  toolCallId,
+  conversationId,
+  workspaceKey,
+  workspaceDir,
+  commandLine,
+  now,
+  aiNote = '',
+}) {
+  const pendingCrossPromotion = config.learnFromApprovals
+    ? findPendingCrossRepoPromotion(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey, now })
+    : null;
+
+  if (config.learnFromApprovals && toolCallId) {
+    store.updateState((cur) => {
+      cur.pending[toolCallId] = {
+        signatures: analysis.signatures,
+        toolName,
+        toolCategory: analysis.toolCategory,
+        anchorKind: analysis.anchorKind || null,
+        crossRepoCandidates: analysis.crossRepoCandidates || [],
+        preview: analysis.preview,
+        conversationId,
+        workspaceKey,
+        ts: now,
+      };
+      return cur;
+    }, now);
+  }
+
+  maybeTakeWriteSnapshot({
+    config,
+    analysis,
+    workspaceDir,
+    commandLine,
+    toolCallId,
+    conversationId,
+    decision: 'first_confirm',
+    store,
+    now,
+  });
+
+  const firstReasonZh = buildDecisionReasonZh('first_confirm', {
+    signatures: analysis.signatures,
+    anchorKind: analysis.anchorKind || null,
+    willPromoteCrossSig: pendingCrossPromotion?.crossSig || null,
+    scope: config.scope,
+    ttlMinutes: config.workspaceTtlMinutes,
+    hasWorkspace: Boolean(workspaceKey),
+    learnFromApprovals: config.learnFromApprovals,
+    aiNote,
+  });
+
+  return config.explainOnPrompt
+    ? { decision: 'ask', reason: firstReasonZh }
+    : { decision: 'allow' };
+}
+
+function evaluatePreToolUseSync(payload, store, now = Date.now(), { deferGreyZone = false } = {}) {
   const config = store.readConfig();
   if (!config.enabled) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
 
   const toolCall = payload?.toolCall || {};
   const toolName = String(toolCall.name || '');
   const toolCallId = String(toolCall.id || '');
   const conversationId = String(payload?.conversationId || '');
+  const workspaceDir = resolveWorkspaceDir(payload);
   const workspaceKey = resolveWorkspaceKey(payload);
+  const commandLine = toolName === 'run_command'
+    ? String(toolCall?.args?.CommandLine || toolCall?.args?.command || '').trim()
+    : '';
 
   // Fast-path category skip before parsing
   if (toolName === 'run_command' && !config.tools?.run_command) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
   if ((toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file') && !config.tools?.files) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
   if (
     (toolName === 'call_mcp_tool' || toolName.startsWith('mcp_') || toolName === 'list_resources' || toolName === 'read_resource') &&
     !config.tools?.mcp
   ) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
 
   const analysis = analyzeToolCall(toolCall, config, {
@@ -189,39 +319,48 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
     artifactDirectoryPath: payload?.artifactDirectoryPath || '',
   });
   if (!isToolCategoryEnabled(analysis.toolCategory, config)) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
 
   // 0. Pass-through (e.g. files inside active workspace or conversation artifact directory)
   if (analysis.passThrough) {
-    return { decision: 'allow' };
+    return { done: true, response: { decision: 'allow' } };
   }
 
-  // 1. Safety guard blocked -> never auto-approve, never learn
+  // 1. Safety guard blocked -> never auto-approve unless eligible grey-zone syntax is verified strictly read-only
   if (!analysis.safe || analysis.signatures.length === 0) {
-    const reasonZh = buildDecisionReasonZh('blocked_guard', {
-      blockedReason: analysis.blockedReason,
-    });
-    const auditExplanation = buildDecisionReasonZh(
-      'blocked_guard',
-      { blockedReason: analysis.blockedReason },
-      { withBadge: false }
-    );
-    store.appendAudit({
-      event: 'blocked_guard',
-      tool: toolName,
-      reason: analysis.blockedReason,
-      explanation: auditExplanation,
-      conversationId,
-      workspaceKey: workspaceKey || null,
-      preview: analysis.preview,
-    });
-    return config.explainOnPrompt
-      ? { decision: 'ask', reason: reasonZh }
-      : { decision: 'allow' };
+    if (deferGreyZone) {
+      const grey = isGreyZoneEligible(analysis, config);
+      if (grey.eligible && grey.zone === 'grey_syntax') {
+        return {
+          done: false,
+          zone: 'grey_syntax',
+          analysis,
+          config,
+          state: null,
+          toolName,
+          toolCallId,
+          conversationId,
+          workspaceDir,
+          workspaceKey,
+          commandLine,
+        };
+      }
+    }
+    return {
+      done: true,
+      response: finalizeBlockedGuard({
+        analysis,
+        config,
+        store,
+        toolName,
+        conversationId,
+        workspaceKey,
+      }),
+    };
   }
 
-  // 2. Explicit forceAsk rule -> always prompt, never learn (overrides Win10 auto mode too!)
+  // 2. Explicit forceAsk rule -> always prompt, never learn (overrides Win10 auto & semantic review too!)
   const crossSigs = (analysis.crossRepoCandidates || []).map((c) => c.crossSig);
   const ruleCheckSigs = [
     ...analysis.signatures,
@@ -250,8 +389,11 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       preview: analysis.preview,
     });
     return {
-      decision: config.forceAskAction === 'ask' ? 'ask' : 'force_ask',
-      reason: reasonZh,
+      done: true,
+      response: {
+        decision: config.forceAskAction === 'ask' ? 'ask' : 'force_ask',
+        reason: reasonZh,
+      },
     };
   }
 
@@ -276,8 +418,11 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       preview: analysis.preview,
     });
     return {
-      decision: 'auto_approve',
-      reason: reasonZh,
+      done: true,
+      response: {
+        decision: 'auto_approve',
+        reason: reasonZh,
+      },
     };
   }
 
@@ -327,16 +472,29 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       return cur;
     }, now);
 
+    const snap = maybeTakeWriteSnapshot({
+      config,
+      analysis,
+      workspaceDir,
+      commandLine,
+      toolCallId,
+      conversationId,
+      decision: 'auto_approve',
+      store,
+      now,
+    });
+
     const displaySigs = matchedSources.map((m) =>
       String(m.matchedSig || '').startsWith('file:read-cross:') ? m.matchedSig : m.sig
     );
     const reasonZh = buildDecisionReasonZh('auto_learned', {
       signatures: displaySigs,
       sources: matchedSources.map(m => m.source),
+      snapshotId: snap?.id || '',
     });
     const auditExplanation = buildDecisionReasonZh(
       'auto_learned',
-      { signatures: displaySigs, sources: matchedSources.map(m => m.source) },
+      { signatures: displaySigs, sources: matchedSources.map(m => m.source), snapshotId: snap?.id || '' },
       { withBadge: false }
     );
     store.appendAudit({
@@ -344,6 +502,7 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
       tool: toolName,
       signatures: displaySigs,
       sources: matchedSources.map(m => m.source),
+      ...(snap ? { snapshotId: snap.id } : {}),
       explanation: auditExplanation,
       conversationId,
       workspaceKey: workspaceKey || null,
@@ -351,46 +510,184 @@ export function handlePreToolUse(payload, store, now = Date.now()) {
     });
 
     return {
+      done: true,
+      response: {
+        decision: 'auto_approve',
+        reason: reasonZh,
+      },
+    };
+  }
+
+  // 4. Not yet approved -> optionally defer unlearned safe commands to semantic review
+  if (deferGreyZone) {
+    const grey = isGreyZoneEligible(analysis, config);
+    if (grey.eligible && grey.zone === 'unlearned_safe') {
+      return {
+        done: false,
+        zone: 'unlearned_safe',
+        analysis,
+        config,
+        state,
+        toolName,
+        toolCallId,
+        conversationId,
+        workspaceDir,
+        workspaceKey,
+        commandLine,
+      };
+    }
+  }
+
+  return {
+    done: true,
+    response: finalizeFirstConfirm({
+      analysis,
+      config,
+      state,
+      store,
+      toolName,
+      toolCallId,
+      conversationId,
+      workspaceKey,
+      workspaceDir,
+      commandLine,
+      now,
+    }),
+  };
+}
+
+/**
+ * Evaluate a PreToolUse payload synchronously (deterministic fast path, no network calls).
+ */
+export function handlePreToolUse(payload, store, now = Date.now()) {
+  return evaluatePreToolUseSync(payload, store, now, { deferGreyZone: false }).response;
+}
+
+/**
+ * Evaluate a PreToolUse payload asynchronously with optional grey-zone semantic review.
+ * Fast-path hits return immediately without invoking any model/network call.
+ */
+export async function handlePreToolUseAsync(payload, store, { now = Date.now(), fetchImpl } = {}) {
+  const step = evaluatePreToolUseSync(payload, store, now, { deferGreyZone: true });
+  if (step.done) {
+    return step.response;
+  }
+
+  const {
+    zone,
+    analysis,
+    config,
+    state,
+    toolName,
+    toolCallId,
+    conversationId,
+    workspaceDir,
+    workspaceKey,
+    commandLine,
+  } = step;
+
+  const review = await reviewCommandSemantics(
+    {
+      commandLine,
+      cwd: payload?.cwd || workspaceDir,
+      workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
+      zone,
+      blockedReason: analysis.blockedReason || '',
+    },
+    config.semanticReview,
+    { fetchImpl }
+  );
+
+  const semanticMeta = review.ok
+    ? {
+        zone,
+        provider: review.provider,
+        model: review.model,
+        latencyMs: review.latencyMs,
+        risk: review.verdict?.risk,
+        confidence: review.verdict?.confidence,
+        approve: review.approve,
+      }
+    : {
+        zone,
+        error: review.error,
+        latencyMs: review.latencyMs || 0,
+        approve: false,
+      };
+
+  if (review.ok && review.approve) {
+    const snap = maybeTakeWriteSnapshot({
+      config,
+      analysis,
+      workspaceDir,
+      commandLine,
+      toolCallId,
+      conversationId,
+      decision: 'auto_approve',
+      forceWrite: review.kind === 'semantic_reversible',
+      store,
+      now,
+    });
+
+    const kind = review.kind || 'semantic_readonly';
+    const sigs = analysis.signatures?.length > 0 ? analysis.signatures : [`semantic:${zone}`];
+    const reasonZh = buildDecisionReasonZh(kind, {
+      signatures: sigs,
+      aiNote: review.reasonZh,
+      snapshotId: snap?.id || '',
+    });
+    const auditExplanation = buildDecisionReasonZh(
+      kind,
+      { signatures: sigs, aiNote: review.reasonZh, snapshotId: snap?.id || '' },
+      { withBadge: false }
+    );
+    store.appendAudit({
+      event: 'auto_approve',
+      tool: toolName,
+      signatures: sigs,
+      sources: ['semantic_review'],
+      semantic: semanticMeta,
+      ...(snap ? { snapshotId: snap.id } : {}),
+      explanation: auditExplanation,
+      conversationId,
+      workspaceKey: workspaceKey || null,
+      preview: analysis.preview,
+    });
+    return {
       decision: 'auto_approve',
       reason: reasonZh,
     };
   }
 
-  // 4. Not yet approved -> record pending for PostToolUse learning, delegate to default policy with Chinese explanation
-  const pendingCrossPromotion = config.learnFromApprovals
-    ? findPendingCrossRepoPromotion(analysis.crossRepoCandidates, { config, state, conversationId, workspaceKey, now })
-    : null;
-
-  if (config.learnFromApprovals && toolCallId) {
-    store.updateState((cur) => {
-      cur.pending[toolCallId] = {
-        signatures: analysis.signatures,
-        toolName,
-        toolCategory: analysis.toolCategory,
-        anchorKind: analysis.anchorKind || null,
-        crossRepoCandidates: analysis.crossRepoCandidates || [],
-        preview: analysis.preview,
-        conversationId,
-        workspaceKey,
-        ts: now,
-      };
-      return cur;
-    }, now);
+  // Fail-safe fallback (AI advised caution, low confidence, timeout, or error)
+  const aiNote = review.ok ? review.reasonZh : '';
+  if (zone === 'grey_syntax') {
+    return finalizeBlockedGuard({
+      analysis,
+      config,
+      store,
+      toolName,
+      conversationId,
+      workspaceKey,
+      aiNote,
+      semanticMeta,
+    });
   }
 
-  const firstReasonZh = buildDecisionReasonZh('first_confirm', {
-    signatures: analysis.signatures,
-    anchorKind: analysis.anchorKind || null,
-    willPromoteCrossSig: pendingCrossPromotion?.crossSig || null,
-    scope: config.scope,
-    ttlMinutes: config.workspaceTtlMinutes,
-    hasWorkspace: Boolean(workspaceKey),
-    learnFromApprovals: config.learnFromApprovals,
+  return finalizeFirstConfirm({
+    analysis,
+    config,
+    state,
+    store,
+    toolName,
+    toolCallId,
+    conversationId,
+    workspaceKey,
+    workspaceDir,
+    commandLine,
+    now,
+    aiNote,
   });
-
-  return config.explainOnPrompt
-    ? { decision: 'ask', reason: firstReasonZh }
-    : { decision: 'allow' };
 }
 
 /**
@@ -569,12 +866,27 @@ export function handlePostToolUse(payload, store, now = Date.now()) {
 }
 
 /**
- * Dispatch a hook event payload cleanly.
+ * Dispatch a hook event payload cleanly (synchronous fast path).
  */
 export function processHookPayload(payload, store, now = Date.now()) {
   const event = String(payload?.hookEventName || '');
   if (event === 'PreToolUse') {
     return handlePreToolUse(payload, store, now);
+  }
+  if (event === 'PostToolUse') {
+    return handlePostToolUse(payload, store, now);
+  }
+  return {};
+}
+
+/**
+ * Dispatch a hook event payload asynchronously (supports optional grey-zone semantic review).
+ */
+export async function processHookPayloadAsync(payload, store, options = {}) {
+  const now = options.now ?? Date.now();
+  const event = String(payload?.hookEventName || '');
+  if (event === 'PreToolUse') {
+    return handlePreToolUseAsync(payload, store, { now, fetchImpl: options.fetchImpl });
   }
   if (event === 'PostToolUse') {
     return handlePostToolUse(payload, store, now);
@@ -707,5 +1019,73 @@ export function explainCommand(commandLine, store, { conversationId = '', worksp
   return {
     commandLine,
     ...res,
+  };
+}
+
+/**
+ * Async dry-run explain helper that also tests the grey-zone semantic reviewer when requested.
+ */
+export async function explainCommandAsync(
+  commandLine,
+  store,
+  { conversationId = '', workspacePath = '', runSemantic = false, fetchImpl } = {},
+  now = Date.now()
+) {
+  const base = explainCommand(commandLine, store, { conversationId, workspacePath }, now);
+  const config = store.readConfig();
+  const analysis = analyzeToolCall(
+    { name: 'run_command', args: { CommandLine: commandLine } },
+    config,
+    { cwd: workspacePath, workspacePaths: workspacePath ? [workspacePath] : [] }
+  );
+  const effectiveConfig = runSemantic
+    ? { ...config, semanticReview: { ...config.semanticReview, enabled: true } }
+    : config;
+  const grey = isGreyZoneEligible(analysis, effectiveConfig);
+  const alreadyDecided =
+    !config.enabled ||
+    !isToolCategoryEnabled(analysis.toolCategory, config) ||
+    base.predictedDecision.startsWith('auto_approve') ||
+    base.predictedDecision.startsWith('force_ask') ||
+    base.predictedDecision.includes('matched forceAsk');
+
+  if (!runSemantic || alreadyDecided || !grey.eligible) {
+    return {
+      ...base,
+      greyZone: grey.eligible ? grey.zone : null,
+      semanticReview: null,
+    };
+  }
+
+  const review = await reviewCommandSemantics(
+    {
+      commandLine,
+      cwd: workspacePath,
+      workspacePaths: workspacePath ? [workspacePath] : [],
+      zone: grey.zone,
+      blockedReason: analysis.blockedReason || '',
+    },
+    effectiveConfig.semanticReview,
+    { fetchImpl }
+  );
+
+  let predictedDecision = base.predictedDecision;
+  let explanation = base.explanation;
+  if (review.ok && review.approve) {
+    predictedDecision = `auto_approve (AI semantic review: ${review.kind})`;
+    explanation = buildDecisionReasonZh(review.kind || 'semantic_readonly', {
+      signatures: analysis.signatures,
+      aiNote: review.reasonZh,
+    });
+  } else if (review.ok && review.reasonZh) {
+    explanation = `${base.explanation} ｜ 语义提示：${review.reasonZh}`;
+  }
+
+  return {
+    ...base,
+    greyZone: grey.zone,
+    semanticReview: review,
+    predictedDecision,
+    explanation,
   };
 }

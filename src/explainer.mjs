@@ -266,6 +266,7 @@ export function describeScopeZh(scope, ttlMinutes = 120, hasWorkspace = true) {
 
 export function describeSourceZh(source) {
   if (source === 'win10_auto_readonly') return 'Win10 只读校验';
+  if (source === 'semantic_review') return 'AI 语义审查';
   if (source === 'persistent') return '常驻白名单';
   if (source === 'persistent_subtree') return '常驻白名单(上级目录)';
   if (source === 'workspace') return '本项目已学习';
@@ -288,7 +289,8 @@ export function buildDecisionReasonZh(kind, info = {}, { withBadge = true } = {}
   const b = (icon) => (withBadge ? `${icon} ` : '');
   if (kind === 'blocked_guard') {
     const risk = describeBlockedReasonZh(info.blockedReason);
-    return `${b('🔴')}高危拦截 ｜ ${risk} ｜ 不自动学习，请仔细核对`;
+    const aiSuffix = info.aiNote ? ` ｜ 语义提示：${info.aiNote}` : '';
+    return `${b('🔴')}高危拦截 ｜ ${risk}${aiSuffix} ｜ 不自动学习，请仔细核对`;
   }
   if (kind === 'force_ask') {
     const desc = describeSignaturesZh(info.signatures);
@@ -298,10 +300,20 @@ export function buildDecisionReasonZh(kind, info = {}, { withBadge = true } = {}
     const desc = describeSignaturesZh(info.signatures);
     return `${b('🟢')}自动放行 ｜ 安全只读/测试：${desc}`;
   }
+  if (kind === 'semantic_readonly') {
+    const note = info.aiNote || describeSignaturesZh(info.signatures);
+    return `${b('🤖')}语义放行 ｜ 安全只读：${note}`;
+  }
+  if (kind === 'semantic_reversible') {
+    const note = info.aiNote || describeSignaturesZh(info.signatures);
+    const snapText = info.snapshotId ? ` ｜ 已建快照 ${info.snapshotId.slice(-8)}` : '';
+    return `${b('🤖')}语义放行 ｜ 可逆工作区操作：${note}${snapText}`;
+  }
   if (kind === 'auto_learned') {
     const desc = describeSignaturesZh(info.signatures);
     const sources = [...new Set((info.sources || []).map(describeSourceZh))].join('/');
-    return `${b('🟢')}相似放行 ｜ ${desc} ｜ ${sources}`;
+    const snapText = info.snapshotId ? ` ｜ 已建快照 ${info.snapshotId.slice(-8)}` : '';
+    return `${b('🟢')}相似放行 ｜ ${desc} ｜ ${sources}${snapText}`;
   }
   if (kind === 'first_confirm') {
     const desc = describeSignaturesZh(info.signatures);
@@ -319,8 +331,9 @@ export function buildDecisionReasonZh(kind, info = {}, { withBadge = true } = {}
       const shortCross = crossPat.length > 42 ? `...${crossPat.slice(-39)}` : crossPat;
       learnText = `${learnText}，并学习跨仓库同类只读 (${shortCross})`;
     }
+    const aiSuffix = info.aiNote ? ` ｜ 语义提示：${info.aiNote}` : '';
     const suffix = info.learnFromApprovals ? ` ｜ ${learnText}（${scopeText}）` : '';
-    return `${b('🟡')}首次确认 ｜ ${desc}${suffix}`;
+    return `${b('🟡')}首次确认 ｜ ${desc}${aiSuffix}${suffix}`;
   }
   return '';
 }
