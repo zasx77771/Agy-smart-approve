@@ -6,7 +6,7 @@
 
 - **工作区直写 + 外部写时复制（CoW）**：仅将当前工作区目录设为 `OpenFilePath`（禁止对盘符根、用户主目录、`Windows`/`Program Files`/`.gemini/config` 开放），工作区外的一切写入全部落入沙盒虚拟层，绝不改坏宿主机文件；
 - **敏感目录彻底隐藏**：默认将 `.ssh`、`.aws`、`.gnupg`、`.kube`、`.docker`、`.gemini\config`、`.config\gh`、`.npmrc`、Chrome/Edge/Firefox 用户数据目录设为 `ClosedFilePath`，沙箱内完全不可见；
-- **默认内核级断网**：默认跑在 `AgySandbox` 离线盒（`NetworkAccess=*,Block` + `ClosedFilePath=InternetAccessDevices` + `DropAdminRights=y` + `BlockNetworkFiles=y`），只有显式传 `allowNetwork: true` 时才切到 `AgySandboxNet` 并交由 `agy-smart-approve` 弹窗确认。
+- **默认内核级断网**：默认跑在 `AgySandbox` 离线盒（免费原生 `ClosedFilePath=InternetAccessDevices` + `NotifyInternetAccessDenied=n` + `DropAdminRights=y` + `BlockNetworkFiles=y`），只有显式传 `allowNetwork: true` 时才切到 `AgySandboxNet` 并交由 `agy-smart-approve` 弹窗确认。
 
 ## 安装方式
 

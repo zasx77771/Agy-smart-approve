@@ -152,6 +152,10 @@ export function configureSandboxBox(
   ini('set', boxName, 'DropAdminRights', 'y');
   ini('set', boxName, 'BlockNetworkFiles', 'y');
   ini('set', boxName, 'BoxNameTitle', 'n');
+  ini('set', boxName, 'NotifyInternetAccessDenied', 'n');
+
+  // Remove any legacy NetworkAccess entry (use 100% free kernel ClosedFilePath=InternetAccessDevices instead)
+  runSyncHidden(loc.iniExe, ['delete', boxName, 'NetworkAccess', '*'], { timeout: 5000 });
 
   // Reset dynamic path lists cleanly before repopulating
   const closedList = [
@@ -165,13 +169,6 @@ export function configureSandboxBox(
     for (let i = 1; i < uniqueClosed.length; i++) {
       ini('append', boxName, 'ClosedFilePath', uniqueClosed[i]);
     }
-  }
-
-  if (allowNetwork) {
-    // Delete NetworkAccess block if previously set on this box
-    runSyncHidden(loc.iniExe, ['delete', boxName, 'NetworkAccess', '*'], { timeout: 5000 });
-  } else {
-    ini('set', boxName, 'NetworkAccess', '*,Block');
   }
 
   const validOpen = [...new Set(openPaths.filter(Boolean).map((p) => path.resolve(p)))];
@@ -345,7 +342,7 @@ export async function runInSandbox({
 
     if (proc.timedOut) {
       // Terminate lingering processes inside the box on timeout
-      runSyncHidden(loc.startExe, [`/box:${boxName}`, '/nosbiectrl', '/terminate'], { timeout: 5000 });
+      runSyncHidden(loc.startExe, [`/box:${boxName}`, '/terminate'], { timeout: 5000 });
     }
 
     const rawStdout = fs.existsSync(stdoutPath) ? fs.readFileSync(stdoutPath, 'utf8') : '';
@@ -394,10 +391,10 @@ export function cleanSandboxBox(boxName = 'all') {
   const targets = boxName === 'all' ? [OFFLINE_BOX, ONLINE_BOX] : [boxName];
   const results = [];
   for (const box of targets) {
-    runSyncHidden(loc.startExe, [`/box:${box}`, '/nosbiectrl', '/terminate'], { timeout: 5000 });
+    runSyncHidden(loc.startExe, [`/box:${box}`, '/terminate'], { timeout: 5000 });
     const res = runSyncHidden(
       loc.startExe,
-      [`/box:${box}`, '/nosbiectrl', '/silent', '/wait', 'delete_contents'],
+      [`/box:${box}`, 'delete_sandbox_silent'],
       { timeout: 15_000 }
     );
     results.push({ box, status: res.status });
