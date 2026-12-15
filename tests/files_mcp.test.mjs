@@ -544,4 +544,52 @@ describe('MCP policies: compound parser, 3-tier classification, deep run_checks 
     assert.equal(expWs.passThrough, true);
     assert.match(expWs.predictedDecision, /pass-through/);
   });
+
+  it('auto-approves offline in-workspace agy-win-sandbox runs while prompting on network/external/sensitive paths', () => {
+    const ws = 'E:\\Co-opProject\\Agy-smart-approve';
+
+    // 1. Offline in-workspace sandbox_exec -> zero-click auto_approve in auto mode
+    const offline = makeMcpPre('sb-1', 'mcp_agy-win-sandbox_sandbox_sandbox_exec', {
+      command: 'npm test',
+      cwd: ws,
+      workspaceDir: ws,
+      allowNetwork: false,
+    });
+    const rOff = processHookPayload(offline, store);
+    assert.equal(rOff.decision, 'auto_approve');
+    assert.match(rOff.reason, /Sandboxie 离线内核沙箱执行/);
+
+    // 2. Networked sandbox_exec -> prompts for approval (not immediate auto-approve)
+    const online = makeMcpPre('sb-2', 'mcp_agy-win-sandbox_sandbox_sandbox_exec', {
+      command: 'npm install',
+      cwd: ws,
+      workspaceDir: ws,
+      allowNetwork: true,
+    });
+    const rOn = processHookPayload(online, store);
+    assert.equal(rOn.decision, 'ask');
+    assert.match(rOn.reason, /Sandboxie 联网沙箱执行/);
+
+    // 3. Outside workspace cwd -> prompts for approval
+    const ext = makeMcpPre('sb-3', 'mcp_agy-win-sandbox_sandbox_sandbox_exec', {
+      command: 'dir',
+      cwd: 'D:\\other-repo',
+      workspaceDir: 'D:\\other-repo',
+      allowNetwork: false,
+    });
+    const rExt = processHookPayload(ext, store);
+    assert.equal(rExt.decision, 'ask');
+    assert.match(rExt.reason, /工作区外目录/);
+
+    // 4. Sensitive path -> hard blocked
+    const sec = makeMcpPre('sb-4', 'mcp_agy-win-sandbox_sandbox_sandbox_exec', {
+      command: 'dir',
+      cwd: 'C:\\Users\\alice\\.ssh',
+      workspaceDir: 'C:\\Users\\alice\\.ssh',
+      allowNetwork: false,
+    });
+    const rSec = processHookPayload(sec, store);
+    assert.equal(rSec.decision, 'ask');
+    assert.match(rSec.reason, /🔴 高危拦截/);
+  });
 });

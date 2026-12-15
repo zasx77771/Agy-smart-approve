@@ -1,0 +1,15 @@
+{
+  "name": "agy-win-sandbox",
+  "displayName": "Win10 Sandboxie Runner",
+  "version": "0.1.0",
+  "description": "Windows 10/11 kernel-level terminal sandbox MCP backed by Sandboxie-Plus (CoW filesystem isolation, hidden credentials, offline-by-default) designed to pair with agy-smart-approve.",
+  "author": {
+    "name": "MayAsteroidea",
+    "url": "https://github.com/zasx77771"
+  },
+  "suggestedPrompts": [
+    "检查本机 Sandboxie-Plus 沙箱状态",
+    "在离线沙箱里运行当前项目的单元测试",
+    "清理沙箱中的写时复制临时文件"
+  ]
+}

@@ -239,6 +239,15 @@ export function describeSignatureZh(sig) {
     return `${actionZh}工作区外目录文件 (${shortDir})`;
   }
 
+  if (s === 'mcp:agy-win-sandbox/sandbox_exec:offline') {
+    return 'Sandboxie 离线内核沙箱执行（仅工作区可写）';
+  }
+  if (s === 'mcp:agy-win-sandbox/sandbox_exec:network') {
+    return 'Sandboxie 联网沙箱执行（需人工确认）';
+  }
+  if (s === 'mcp:agy-win-sandbox/sandbox_exec:external') {
+    return 'Sandboxie 沙箱执行（工作区外目录）';
+  }
   if (s.startsWith('mcp:')) {
     const target = s.slice(4);
     if (target.endsWith('/*')) {

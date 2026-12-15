@@ -198,6 +198,7 @@ const SYSTEM_WRITE_BLOCKED_PATTERNS = [
 const KNOWN_COMPOUND_MCP_SERVERS = [
   'agy-fast_fast',
   'agy-beautify_agy-dsh-subagent',
+  'agy-win-sandbox_sandbox',
 ];
 
 const MCP_VERB_BOUNDARY_RE =
@@ -1593,6 +1594,112 @@ export function analyzeToolCall(toolCall, config, context = {}) {
           blockedReason: `never_auto_approve:${pat}`,
           signatures: [],
           preview: fullId,
+        };
+      }
+    }
+
+    // 3a-0. Dedicated companion Win10 kernel sandbox (`agy-win-sandbox`) integration
+    if (
+      server === 'agy-win-sandbox_sandbox' ||
+      server === 'agy-win-sandbox' ||
+      server === 'win-sandbox'
+    ) {
+      if (tool === 'sandbox_status') {
+        return {
+          toolCategory: 'mcp',
+          safe: true,
+          autoApproveImmediate: mode === 'auto' && mcpPolicy !== 'conservative',
+          tier: 'readonly',
+          blockedReason: null,
+          signatures: ['mcp:agy-win-sandbox/sandbox_status'],
+          preview: fullId,
+        };
+      }
+      if (tool === 'sandbox_clean') {
+        return {
+          toolCategory: 'mcp',
+          safe: mode !== 'strict',
+          autoApproveImmediate: false,
+          tier: 'write',
+          blockedReason: mode === 'strict' ? `strict_mode_mcp_write:${fullId}` : null,
+          signatures: mode === 'strict' ? [] : ['mcp:agy-win-sandbox/sandbox_clean'],
+          preview: fullId,
+        };
+      }
+      if (tool === 'sandbox_exec') {
+        const rawWs = String(toolArgs?.workspaceDir || toolArgs?.cwd || context?.cwd || '').trim();
+        const rawCwd = String(toolArgs?.cwd || rawWs).trim();
+        const allowNetwork = Boolean(toolArgs?.allowNetwork);
+        const cmdPreview = String(toolArgs?.command || '').trim().slice(0, 72);
+
+        for (const p of [rawWs, rawCwd].filter(Boolean)) {
+          const normP = normalizePathKey(p);
+          if (isSensitiveNormalizedPath(normP)) {
+            return {
+              toolCategory: 'mcp',
+              safe: false,
+              autoApproveImmediate: false,
+              blockedReason: 'sensitive_path',
+              detail: p,
+              signatures: [],
+              preview: `${fullId} (${p})`,
+            };
+          }
+          if (isSystemProtectedWritePath(normP)) {
+            return {
+              toolCategory: 'mcp',
+              safe: false,
+              autoApproveImmediate: false,
+              blockedReason: 'system_protected_path',
+              detail: p,
+              signatures: [],
+              preview: `${fullId} (${p})`,
+            };
+          }
+        }
+
+        const wsPaths = Array.isArray(context?.workspacePaths) ? context.workspacePaths : [];
+        const inActiveWorkspace =
+          wsPaths.length === 0
+            ? Boolean(rawWs)
+            : Boolean(rawWs) &&
+              wsPaths.some((ws) => isPathInsideDir(rawWs, ws)) &&
+              wsPaths.some((ws) => isPathInsideDir(rawCwd, ws));
+
+        if (!allowNetwork && inActiveWorkspace) {
+          return {
+            toolCategory: 'mcp',
+            safe: true,
+            autoApproveImmediate: mode === 'auto' && mcpPolicy !== 'conservative',
+            tier: 'readonly',
+            blockedReason: null,
+            signatures: ['mcp:agy-win-sandbox/sandbox_exec:offline'],
+            preview: cmdPreview ? `${fullId}: ${cmdPreview}` : fullId,
+          };
+        }
+
+        if (mode === 'strict') {
+          return {
+            toolCategory: 'mcp',
+            safe: false,
+            autoApproveImmediate: false,
+            blockedReason: `strict_mode_mcp_write:${fullId}`,
+            signatures: [],
+            preview: cmdPreview ? `${fullId}: ${cmdPreview}` : fullId,
+          };
+        }
+
+        const sig = allowNetwork
+          ? 'mcp:agy-win-sandbox/sandbox_exec:network'
+          : 'mcp:agy-win-sandbox/sandbox_exec:external';
+        return {
+          toolCategory: 'mcp',
+          safe: true,
+          autoApproveImmediate: false,
+          tier: 'write',
+          blockedReason: null,
+          signatures: [sig],
+          preview: cmdPreview ? `${fullId}: ${cmdPreview}` : fullId,
         };
       }
     }

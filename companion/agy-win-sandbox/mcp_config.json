@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "sandbox": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp_server.mjs"
+      ],
+      "tools": {
+        "sandbox_exec": {
+          "eager": true
+        },
+        "sandbox_status": {
+          "eager": true
+        },
+        "sandbox_clean": {
+          "eager": false
+        }
+      }
+    }
+  }
+}
